@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"os"
 	"strings"
 )
 
@@ -35,22 +34,33 @@ type Store interface {
 	List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 }
 
-func storeKindFromEnv() string {
-	kind := strings.ToLower(strings.TrimSpace(os.Getenv("STORE")))
+func storeKindFromEnv() (string, error) {
+	kind, err := lookupSetting("STORE")
+	if err != nil {
+		return "", err
+	}
+	kind = strings.ToLower(strings.TrimSpace(kind))
 	if kind == "" {
-		if strings.TrimSpace(os.Getenv("S3_BUCKET")) != "" {
-			return "s3"
+		bucket, err := lookupSetting("S3_BUCKET")
+		if err != nil {
+			return "", err
 		}
-		return "fs"
+		if strings.TrimSpace(bucket) != "" {
+			return "s3", nil
+		}
+		return "fs", nil
 	}
 	if kind == "filesystem" {
-		return "fs"
+		return "fs", nil
 	}
-	return kind
+	return kind, nil
 }
 
 func newStoreFromEnv(dataDir string) (Store, string, error) {
-	kind := storeKindFromEnv()
+	kind, err := storeKindFromEnv()
+	if err != nil {
+		return nil, "", err
+	}
 	switch kind {
 	case "fs":
 		st, err := NewFSStore(dataDir)

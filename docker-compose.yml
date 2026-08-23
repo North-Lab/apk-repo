@@ -59,6 +59,15 @@ services:
       S3_PATH_STYLE: ${S3_PATH_STYLE:-true}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-minio}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-minio-secret}
+      # Docker/K8s secret convention: FOO or FOO_FILE / FOO__FILE.
+      # Example: AWS_SECRET_ACCESS_KEY_FILE=/run/secrets/aws_secret
+      AWS_SECRET_ACCESS_KEY_FILE: ${AWS_SECRET_ACCESS_KEY_FILE:-}
+      AWS_ACCESS_KEY_ID_FILE: ${AWS_ACCESS_KEY_ID_FILE:-}
+      AWS_SESSION_TOKEN_FILE: ${AWS_SESSION_TOKEN_FILE:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+      AWS_PROFILE: ${AWS_PROFILE:-}
+      AWS_SHARED_CREDENTIALS_FILE: ${AWS_SHARED_CREDENTIALS_FILE:-}
+      AWS_CONFIG_FILE: ${AWS_CONFIG_FILE:-}
     volumes:
       - apk-data:/data
       # Same RSA private key as North-Lab/builds (MELANGE_SIGNING_KEY / melange.rsa).

@@ -171,16 +171,112 @@ func TestS3StoreMissingIsNotFound(t *testing.T) {
 
 func TestStoreKindFromEnv(t *testing.T) {
 	t.Setenv("STORE", "")
+	t.Setenv("STORE_FILE", "")
+	t.Setenv("STORE__FILE", "")
 	t.Setenv("S3_BUCKET", "")
-	if storeKindFromEnv() != "fs" {
-		t.Fatal("empty should be fs")
+	t.Setenv("S3_BUCKET_FILE", "")
+	t.Setenv("S3_BUCKET__FILE", "")
+	kind, err := storeKindFromEnv()
+	if err != nil || kind != "fs" {
+		t.Fatalf("empty should be fs: %q %v", kind, err)
 	}
 	t.Setenv("S3_BUCKET", "apk")
-	if storeKindFromEnv() != "s3" {
-		t.Fatal("bucket without STORE should default s3")
+	kind, err = storeKindFromEnv()
+	if err != nil || kind != "s3" {
+		t.Fatalf("bucket without STORE should default s3: %q %v", kind, err)
 	}
 	t.Setenv("STORE", "fs")
-	if storeKindFromEnv() != "fs" {
-		t.Fatal("STORE=fs wins")
+	kind, err = storeKindFromEnv()
+	if err != nil || kind != "fs" {
+		t.Fatalf("STORE=fs wins: %q %v", kind, err)
+	}
+}
+
+func TestS3ConfigFromEnvFilesOnly(t *testing.T) {
+	clearS3Env(t)
+	t.Setenv("S3_BUCKET_FILE", writeSecret(t, "bucket", "apk-from-file\n"))
+	t.Setenv("S3_PREFIX_FILE", writeSecret(t, "prefix", "prod\n"))
+	t.Setenv("S3_ENDPOINT__FILE", writeSecret(t, "endpoint", "http://minio:9000\n"))
+	t.Setenv("S3_REGION_FILE", writeSecret(t, "region", "eu-west-1\n"))
+	t.Setenv("S3_PATH_STYLE_FILE", writeSecret(t, "pathstyle", "true\n"))
+	t.Setenv("AWS_ACCESS_KEY_ID_FILE", writeSecret(t, "akid", "AKIAFILE\n"))
+	t.Setenv("AWS_SECRET_ACCESS_KEY_FILE", writeSecret(t, "secret", "secret-from-file\n"))
+	t.Setenv("AWS_SESSION_TOKEN_FILE", writeSecret(t, "token", "session-from-file\n"))
+	cfg, err := s3ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Bucket != "apk-from-file" || cfg.Prefix != "prod" || cfg.Endpoint != "http://minio:9000" {
+		t.Fatalf("s3 fields: %#v", cfg)
+	}
+	if cfg.Region != "eu-west-1" || !cfg.PathStyle {
+		t.Fatalf("region/path-style: %#v", cfg)
+	}
+	if cfg.AccessKey != "AKIAFILE" || cfg.SecretKey != "secret-from-file" || cfg.SessionToken != "session-from-file" {
+		t.Fatalf("creds should come from *_FILE, not process env")
+	}
+
+	st, err := NewS3StoreFromEnv(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.bucket != "apk-from-file" || st.prefix != "prod" {
+		t.Fatalf("store constructed from files: bucket=%q prefix=%q", st.bucket, st.prefix)
+	}
+}
+
+func TestS3ConfigAccessIDAliasFromFile(t *testing.T) {
+	clearS3Env(t)
+	t.Setenv("S3_BUCKET", "apk")
+	t.Setenv("AWS_ACCESS_ID_FILE", writeSecret(t, "akid", "alias-key\n"))
+	t.Setenv("AWS_SECRET_ACCESS_KEY__FILE", writeSecret(t, "secret", "alias-secret\n"))
+	cfg, err := s3ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AccessKey != "alias-key" || cfg.SecretKey != "alias-secret" {
+		t.Fatalf("alias: %#v", cfg)
+	}
+}
+
+func TestS3ConfigSharedFilesArePaths(t *testing.T) {
+	clearS3Env(t)
+	t.Setenv("S3_BUCKET", "apk")
+	credsPath := writeSecret(t, "credentials", "[default]\n")
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE_FILE", writeSecret(t, "creds-path", credsPath+"\n"))
+	t.Setenv("AWS_CONFIG_FILE_FILE", writeSecret(t, "config-path", "/tmp/aws-config\n"))
+	t.Setenv("AWS_PROFILE_FILE", writeSecret(t, "profile", "ci\n"))
+	cfg, err := s3ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SharedCredentialsFile != credsPath {
+		t.Fatalf("shared creds path %q", cfg.SharedCredentialsFile)
+	}
+	if cfg.SharedConfigFile != "/tmp/aws-config" || cfg.Profile != "ci" {
+		t.Fatalf("config/profile: %#v", cfg)
+	}
+}
+
+func clearS3Env(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{
+		"STORE", "STORE_FILE", "STORE__FILE",
+		"S3_BUCKET", "S3_BUCKET_FILE", "S3_BUCKET__FILE",
+		"S3_PREFIX", "S3_PREFIX_FILE", "S3_PREFIX__FILE",
+		"S3_ENDPOINT", "S3_ENDPOINT_FILE", "S3_ENDPOINT__FILE",
+		"S3_REGION", "S3_REGION_FILE", "S3_REGION__FILE",
+		"S3_PATH_STYLE", "S3_PATH_STYLE_FILE", "S3_PATH_STYLE__FILE",
+		"AWS_REGION", "AWS_REGION_FILE", "AWS_REGION__FILE",
+		"AWS_DEFAULT_REGION", "AWS_DEFAULT_REGION_FILE", "AWS_DEFAULT_REGION__FILE",
+		"AWS_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID_FILE", "AWS_ACCESS_KEY_ID__FILE",
+		"AWS_ACCESS_ID", "AWS_ACCESS_ID_FILE", "AWS_ACCESS_ID__FILE",
+		"AWS_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY_FILE", "AWS_SECRET_ACCESS_KEY__FILE",
+		"AWS_SESSION_TOKEN", "AWS_SESSION_TOKEN_FILE", "AWS_SESSION_TOKEN__FILE",
+		"AWS_PROFILE", "AWS_PROFILE_FILE", "AWS_PROFILE__FILE",
+		"AWS_SHARED_CREDENTIALS_FILE", "AWS_SHARED_CREDENTIALS_FILE_FILE", "AWS_SHARED_CREDENTIALS_FILE__FILE",
+		"AWS_CONFIG_FILE", "AWS_CONFIG_FILE_FILE", "AWS_CONFIG_FILE__FILE",
+	} {
+		t.Setenv(name, "")
 	}
 }

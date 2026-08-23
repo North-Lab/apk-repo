@@ -61,9 +61,25 @@ Local/dev is HTTP-only (`AUTO_HTTPS=off`). For TLS, set `DOMAIN`, `AUTO_HTTPS=on
 | `S3_BUCKET` | Bucket name. Required for `STORE=s3` |
 | `S3_PREFIX` | Optional key prefix inside the bucket |
 | `S3_ENDPOINT` | S3 API URL (empty = AWS). MinIO/Garage/R2/Ceph set this |
-| `S3_REGION` | Region (default `us-east-1`) |
+| `S3_REGION` | Region (default `us-east-1`). Also accepts `AWS_REGION` / `AWS_DEFAULT_REGION` |
 | `S3_PATH_STYLE` | `true` for MinIO and most self-hosted S3 |
-| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | Credentials (or the default AWS chain). Never commit |
+| `AWS_ACCESS_KEY_ID` | Access key. Alias: `AWS_ACCESS_ID`. With secret, passed as static SDK credentials |
+| `AWS_SECRET_ACCESS_KEY` | Secret key. Never commit |
+| `AWS_SESSION_TOKEN` | Optional session token |
+| `AWS_PROFILE` | Shared-config profile when no static key+secret |
+| `AWS_SHARED_CREDENTIALS_FILE` | Path to a credentials file (or default chain / IRSA / instance role) |
+| `AWS_CONFIG_FILE` | Path to an AWS config file |
+
+Every S3/AWS setting above also accepts Docker/K8s secret files. For a logical name `FOO`: `FOO` (non-empty env) wins, then `FOO_FILE`, then `FOO__FILE`. The file is read and a trailing newline is trimmed. A missing file is a startup error. Empty file is an empty value. File contents are never logged.
+
+```bash
+# Compose / K8s secret mount
+AWS_SECRET_ACCESS_KEY_FILE=/run/secrets/aws_secret
+# Joe's alternate form
+AWS_SECRET_ACCESS_KEY__FILE=/run/secrets/aws_secret
+```
+
+If access key + secret resolve (env or file), they are passed as static credentials so they do not need to be in the process environment. Otherwise the default AWS chain is used (IRSA, instance role, shared config).
 | `SIGNING_KEY` | Path to the builds RSA private key (PKCS#1 PEM). Required for PUT/DELETE. Empty or missing → **503** on writes; GET still works |
 | `SIGNING_KEY_FILE` | Host path compose bind-mounts at `/secrets/melange.rsa` (default `./secrets/melange.rsa`) |
 | `MELANGE_BIN` | `melange` binary used to rebuild the index (default `/usr/bin/melange` in the image) |

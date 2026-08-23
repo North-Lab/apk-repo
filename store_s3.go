@@ -5,12 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
@@ -35,22 +35,70 @@ type S3Store struct {
 }
 
 type S3Config struct {
-	Bucket    string
-	Prefix    string
-	Endpoint  string
-	Region    string
-	PathStyle bool
+	Bucket                string
+	Prefix                string
+	Endpoint              string
+	Region                string
+	PathStyle             bool
+	AccessKey             string
+	SecretKey             string
+	SessionToken          string
+	Profile               string
+	SharedCredentialsFile string
+	SharedConfigFile      string
 }
 
 func NewS3StoreFromEnv(ctx context.Context) (*S3Store, error) {
-	cfg := S3Config{
-		Bucket:    strings.TrimSpace(os.Getenv("S3_BUCKET")),
-		Prefix:    strings.TrimSpace(os.Getenv("S3_PREFIX")),
-		Endpoint:  strings.TrimSpace(os.Getenv("S3_ENDPOINT")),
-		Region:    strings.TrimSpace(os.Getenv("S3_REGION")),
-		PathStyle: parseBoolish(os.Getenv("S3_PATH_STYLE")),
+	cfg, err := s3ConfigFromEnv()
+	if err != nil {
+		return nil, err
 	}
 	return NewS3Store(ctx, cfg)
+}
+
+func s3ConfigFromEnv() (S3Config, error) {
+	var cfg S3Config
+	var err error
+	if cfg.Bucket, err = lookupSetting("S3_BUCKET"); err != nil {
+		return cfg, err
+	}
+	if cfg.Prefix, err = lookupSetting("S3_PREFIX"); err != nil {
+		return cfg, err
+	}
+	if cfg.Endpoint, err = lookupSetting("S3_ENDPOINT"); err != nil {
+		return cfg, err
+	}
+	if cfg.Region, err = lookupSettingAny("S3_REGION", "AWS_REGION", "AWS_DEFAULT_REGION"); err != nil {
+		return cfg, err
+	}
+	pathStyle, err := lookupSetting("S3_PATH_STYLE")
+	if err != nil {
+		return cfg, err
+	}
+	cfg.PathStyle = parseBoolish(pathStyle)
+	if cfg.AccessKey, err = lookupSettingAny("AWS_ACCESS_KEY_ID", "AWS_ACCESS_ID"); err != nil {
+		return cfg, err
+	}
+	if cfg.SecretKey, err = lookupSetting("AWS_SECRET_ACCESS_KEY"); err != nil {
+		return cfg, err
+	}
+	if cfg.SessionToken, err = lookupSetting("AWS_SESSION_TOKEN"); err != nil {
+		return cfg, err
+	}
+	if cfg.Profile, err = lookupSetting("AWS_PROFILE"); err != nil {
+		return cfg, err
+	}
+	if cfg.SharedCredentialsFile, err = lookupSetting("AWS_SHARED_CREDENTIALS_FILE"); err != nil {
+		return cfg, err
+	}
+	if cfg.SharedConfigFile, err = lookupSetting("AWS_CONFIG_FILE"); err != nil {
+		return cfg, err
+	}
+	cfg.Bucket = strings.TrimSpace(cfg.Bucket)
+	cfg.Prefix = strings.TrimSpace(cfg.Prefix)
+	cfg.Endpoint = strings.TrimSpace(cfg.Endpoint)
+	cfg.Region = strings.TrimSpace(cfg.Region)
+	return cfg, nil
 }
 
 func parseBoolish(raw string) bool {
@@ -71,6 +119,20 @@ func NewS3Store(ctx context.Context, sc S3Config) (*S3Store, error) {
 	}
 	loadOpts := []func(*config.LoadOptions) error{
 		config.WithRegion(sc.Region),
+	}
+	if sc.AccessKey != "" && sc.SecretKey != "" {
+		loadOpts = append(loadOpts, config.WithCredentialsProvider(
+			credentials.NewStaticCredentialsProvider(sc.AccessKey, sc.SecretKey, sc.SessionToken),
+		))
+	}
+	if sc.Profile != "" {
+		loadOpts = append(loadOpts, config.WithSharedConfigProfile(sc.Profile))
+	}
+	if sc.SharedCredentialsFile != "" {
+		loadOpts = append(loadOpts, config.WithSharedCredentialsFiles([]string{sc.SharedCredentialsFile}))
+	}
+	if sc.SharedConfigFile != "" {
+		loadOpts = append(loadOpts, config.WithSharedConfigFiles([]string{sc.SharedConfigFile}))
 	}
 	awsCfg, err := config.LoadDefaultConfig(ctx, loadOpts...)
 	if err != nil {
