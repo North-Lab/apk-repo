@@ -1,0 +1,50 @@
+# Close PRs that come from forks. GitHub cannot disable forks on a public
+# repo; this is the supported way to reject outsider contributions.
+#
+# pull_request_target runs in the base repo so GITHUB_TOKEN can close a fork
+# PR (pull_request cannot). Do not checkout the PR head or run tests here.
+name: close-fork-prs
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+jobs:
+  close-fork-pr:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on:
+      group: self-hosted
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Comment and close
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body =
+              'This repository only accepts pull requests from branches on ' +
+              'North-Lab/apk-repo, not from forks.';
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const alreadyCommented = comments.some(
+              (c) =>
+                c.user?.login === 'github-actions[bot]' &&
+                c.body?.includes('only accepts pull requests from branches on North-Lab/apk-repo')
+            );
+            if (!alreadyCommented) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+            await github.rest.pulls.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number,
+              state: 'closed',
+            });
