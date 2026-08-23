@@ -62,13 +62,19 @@ func TestFakeIndexerListsEveryAPK(t *testing.T) {
 }
 
 func TestMelangeProductionCommandDocumented(t *testing.T) {
-	// Production shells out to:
-	//   melange index -o APKINDEX.tar.gz -a <arch> --signing-key $SIGNING_KEY *.apk
-	// scripts/reindex.sh runs the same command. This test pins the argv builder.
 	args := MelangeIndexArgs("aarch64", "$SIGNING_KEY", "APKINDEX.tar.gz", []string{"pkg.apk"})
 	joined := "melange " + strings.Join(args, " ")
 	if !strings.Contains(joined, "index -o APKINDEX.tar.gz -a aarch64 --signing-key $SIGNING_KEY pkg.apk") {
-		t.Fatalf("production command drifted: %s", joined)
+		t.Fatalf("first-publish command drifted: %s", joined)
+	}
+	merge := MelangeIndexMergeArgs("aarch64", "$SIGNING_KEY", "APKINDEX.tar.gz", "APKINDEX.tar.gz", []string{"pkg.apk"})
+	merged := "melange " + strings.Join(merge, " ")
+	if !strings.Contains(merged, "index -o APKINDEX.tar.gz -a aarch64 --signing-key $SIGNING_KEY --merge --source APKINDEX.tar.gz pkg.apk") {
+		t.Fatalf("merge command drifted: %s", merged)
+	}
+	sign := MelangeSignIndexArgs("$SIGNING_KEY", "APKINDEX.tar.gz")
+	if strings.Join(sign, " ") != "sign-index --signing-key $SIGNING_KEY --force APKINDEX.tar.gz" {
+		t.Fatalf("sign-index drifted: %#v", sign)
 	}
 	script, err := os.ReadFile("scripts/reindex.sh")
 	if err != nil {
@@ -76,5 +82,34 @@ func TestMelangeProductionCommandDocumented(t *testing.T) {
 	}
 	if !strings.Contains(string(script), "melange index -o APKINDEX.tar.gz -a") {
 		t.Fatal("scripts/reindex.sh should document the real melange index command")
+	}
+}
+
+func TestFakeIndexerMergeAndRemove(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "APKINDEX.tar.gz")
+	if err := writeFakeIndex(src, []string{"one-1.0-r0.apk"}); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(dir, "out.tar.gz")
+	if err := (FakeIndexer{}).Merge("x86_64", dir, "/unused", dest, src, []string{"two-1.0-r0.apk"}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "one-1.0-r0.apk") || !strings.Contains(string(body), "two-1.0-r0.apk") {
+		t.Fatalf("merge: %q", body)
+	}
+	if err := (FakeIndexer{}).Remove("x86_64", dir, "/unused", dest, dest, []string{"one-1.0-r0.apk"}); err != nil {
+		t.Fatal(err)
+	}
+	body, err = os.ReadFile(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "one-1.0-r0.apk") || !strings.Contains(string(body), "two-1.0-r0.apk") {
+		t.Fatalf("remove: %q", body)
 	}
 }

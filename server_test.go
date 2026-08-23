@@ -436,6 +436,19 @@ func (f failIfPresent) Rebuild(arch, archDir, key, dest string) error {
 	return f.inner.Rebuild(arch, archDir, key, dest)
 }
 
+func (f failIfPresent) Merge(arch, workDir, key, dest, source string, apks []string) error {
+	for _, n := range apks {
+		if n == f.name {
+			return f.err
+		}
+	}
+	return f.inner.Merge(arch, workDir, key, dest, source, apks)
+}
+
+func (f failIfPresent) Remove(arch, workDir, key, dest, source string, names []string) error {
+	return f.inner.Remove(arch, workDir, key, dest, source, names)
+}
+
 func TestReindexFailureRollsBackNewAPK(t *testing.T) {
 	s, h := testServer(t)
 	first := dummyAPK("first", "1.0-r0")

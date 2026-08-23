@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Rebuild a signed APKINDEX.tar.gz from every .apk in an arch directory.
+# Full-tree repair: rebuild a signed APKINDEX.tar.gz from every .apk in a
+# local arch directory. The server does *not* do this on publish.
 #
-# apk-repo runs the equivalent after every successful .apk PUT or DELETE:
+# Default publish path (incremental):
+#   PUT:    melange index -o APKINDEX.tar.gz -a <arch> --signing-key $KEY \
+#             --merge --source APKINDEX.tar.gz new.apk
+#   DELETE: filter that name out of APKINDEX, then
+#             melange sign-index --signing-key $KEY --force APKINDEX.tar.gz
 #
-#   melange index -o APKINDEX.tar.gz -a <arch> --signing-key $SIGNING_KEY *.apk
-#
-# This script is the operator/docs entry point for the same command. Prefer
-# letting the server rebuild; only run this by hand if you need to repair a
-# volume outside the HTTP API.
+# Use this script only to repair a local tree outside the HTTP API:
 #
 # Usage: reindex.sh <arch-dir> <arch> <signing-key>
 set -euo pipefail

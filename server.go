@@ -317,7 +317,7 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Reindex even on identical bytes so a previous failed rebuild can heal.
-	if err := s.reindex(r.Context(), arch); err != nil {
+	if err := s.reindexPut(r.Context(), arch, []string{name}); err != nil {
 		if outcome == storedCreated {
 			_ = s.store.Delete(r.Context(), key)
 		}
@@ -365,7 +365,7 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error\n", http.StatusInternalServerError)
 		return
 	}
-	if err := s.reindex(r.Context(), arch); err != nil {
+	if err := s.reindexDelete(r.Context(), arch, []string{name}); err != nil {
 		s.writeError(w, err)
 		return
 	}
@@ -391,9 +391,9 @@ func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, err)
 		return
 	}
-	for _, a := range uniqueArches(uploaded) {
-		unlock := s.lockArch(a)
-		err := s.reindex(r.Context(), a)
+	for arch, names := range groupUploadedByArch(uploaded) {
+		unlock := s.lockArch(arch)
+		err := s.reindexPut(r.Context(), arch, names)
 		unlock()
 		if err != nil {
 			s.writeError(w, err)
@@ -424,16 +424,90 @@ func (s *Server) requireSigningKey(w http.ResponseWriter) bool {
 	return false
 }
 
-func (s *Server) reindex(ctx context.Context, arch string) error {
+func (s *Server) reindexPut(ctx context.Context, arch string, apkNames []string) error {
 	if !s.signingKeyReady() {
 		return errNoSigningKey
 	}
+	if len(apkNames) == 0 {
+		return nil
+	}
+	scratch, err := os.MkdirTemp("", "apk-reindex-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(scratch)
+
+	indexKey := "os/" + arch + "/APKINDEX.tar.gz"
+	source := filepath.Join(scratch, "APKINDEX.tar.gz")
+	if _, err := s.fetchObject(ctx, indexKey, source); err != nil && !errors.Is(err, errNotFound) {
+		return err
+	}
+	for _, name := range apkNames {
+		if !isAPK(name) {
+			continue
+		}
+		key, err := objectKey(arch, name)
+		if err != nil {
+			return err
+		}
+		if err := s.fetchObjectRequired(ctx, key, filepath.Join(scratch, name)); err != nil {
+			return err
+		}
+	}
+	dest := filepath.Join(scratch, "APKINDEX.out.tar.gz")
+	sourceArg := ""
+	if fileExists(source) {
+		sourceArg = source
+	}
+	if err := s.indexer.Merge(arch, scratch, s.signingKey, dest, sourceArg, apkNames); err != nil {
+		if isUnsupportedIncremental(err) {
+			s.log.Warn("incremental merge unsupported; falling back to full-tree reindex", "arch", arch, "err", err)
+			return s.reindexFull(ctx, arch)
+		}
+		return err
+	}
+	return s.commitIndex(ctx, indexKey, dest)
+}
+
+func (s *Server) reindexDelete(ctx context.Context, arch string, names []string) error {
+	if !s.signingKeyReady() {
+		return errNoSigningKey
+	}
+	scratch, err := os.MkdirTemp("", "apk-reindex-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(scratch)
+
+	indexKey := "os/" + arch + "/APKINDEX.tar.gz"
+	source := filepath.Join(scratch, "APKINDEX.tar.gz")
+	ok, err := s.fetchObject(ctx, indexKey, source)
+	if err != nil && !errors.Is(err, errNotFound) {
+		return err
+	}
+	if !ok {
+		return s.deleteIndex(ctx, indexKey)
+	}
+	dest := filepath.Join(scratch, "APKINDEX.out.tar.gz")
+	if err := s.indexer.Remove(arch, scratch, s.signingKey, dest, source, names); err != nil {
+		if isUnsupportedIncremental(err) {
+			s.log.Warn("incremental remove unsupported; falling back to full-tree reindex", "arch", arch, "err", err)
+			return s.reindexFull(ctx, arch)
+		}
+		return err
+	}
+	return s.commitIndex(ctx, indexKey, dest)
+}
+
+// reindexFull downloads every apk for arch. Used only when incremental
+// merge/remove cannot produce a signed index (old melange without --merge).
+func (s *Server) reindexFull(ctx context.Context, arch string) error {
 	prefix := "os/" + arch + "/"
 	objs, err := s.store.List(ctx, prefix)
 	if err != nil {
 		return err
 	}
-	scratch, err := os.MkdirTemp("", "apk-reindex-*")
+	scratch, err := os.MkdirTemp("", "apk-reindex-full-*")
 	if err != nil {
 		return err
 	}
@@ -445,29 +519,55 @@ func (s *Server) reindex(ctx context.Context, arch string) error {
 		if !isAPK(name) {
 			continue
 		}
-		rc, _, err := s.store.Get(ctx, o.Key)
-		if err != nil {
-			return err
-		}
-		data, err := io.ReadAll(rc)
-		rc.Close()
-		if err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(scratch, name), data, 0o644); err != nil {
+		if err := s.fetchObjectRequired(ctx, o.Key, filepath.Join(scratch, name)); err != nil {
 			return err
 		}
 		apks = append(apks, name)
 	}
-
 	indexKey := prefix + "APKINDEX.tar.gz"
 	dest := filepath.Join(scratch, "APKINDEX.tar.gz")
 	if len(apks) == 0 {
-		_ = s.store.Delete(ctx, indexKey)
-		return nil
+		return s.deleteIndex(ctx, indexKey)
 	}
 	if err := s.indexer.Rebuild(arch, scratch, s.signingKey, dest); err != nil {
 		return err
+	}
+	return s.commitIndex(ctx, indexKey, dest)
+}
+
+func (s *Server) fetchObject(ctx context.Context, key, dest string) (bool, error) {
+	rc, _, err := s.store.Get(ctx, key)
+	if err != nil {
+		if errors.Is(err, errNotFound) {
+			return false, errNotFound
+		}
+		return false, err
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(rc)
+	if err != nil {
+		return false, err
+	}
+	if err := os.WriteFile(dest, data, 0o644); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *Server) fetchObjectRequired(ctx context.Context, key, dest string) error {
+	ok, err := s.fetchObject(ctx, key, dest)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errNotFound
+	}
+	return nil
+}
+
+func (s *Server) commitIndex(ctx context.Context, indexKey, dest string) error {
+	if !fileExists(dest) {
+		return s.deleteIndex(ctx, indexKey)
 	}
 	idx, err := os.ReadFile(dest)
 	if err != nil {
@@ -479,21 +579,34 @@ func (s *Server) reindex(ctx context.Context, arch string) error {
 	})
 }
 
-func uniqueArches(uploaded []string) []string {
-	seen := make(map[string]struct{})
-	var out []string
+func (s *Server) deleteIndex(ctx context.Context, indexKey string) error {
+	if err := s.store.Delete(ctx, indexKey); err != nil && !errors.Is(err, errNotFound) {
+		return err
+	}
+	return nil
+}
+
+func groupUploadedByArch(uploaded []string) map[string][]string {
+	out := make(map[string][]string)
+	seen := make(map[string]map[string]struct{})
 	for _, p := range uploaded {
 		p = strings.Trim(filepath.ToSlash(p), "/")
 		parts := strings.Split(p, "/")
 		if len(parts) < 3 || parts[0] != "os" {
 			continue
 		}
-		arch := parts[1]
-		if _, ok := seen[arch]; ok {
+		arch, name := parts[1], parts[2]
+		if !isAPK(name) {
 			continue
 		}
-		seen[arch] = struct{}{}
-		out = append(out, arch)
+		if seen[arch] == nil {
+			seen[arch] = make(map[string]struct{})
+		}
+		if _, ok := seen[arch][name]; ok {
+			continue
+		}
+		seen[arch][name] = struct{}{}
+		out[arch] = append(out[arch], name)
 	}
 	return out
 }

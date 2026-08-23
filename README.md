@@ -144,15 +144,23 @@ Concurrent publishes of the same arch take a per-arch mutex around write + `mela
 
 ## How the index is rebuilt
 
-`melange index` still needs a local directory of `.apk` files. Under the per-arch lock the server:
+Reindex is incremental so a publish does not pull the whole arch tree onto the VM.
 
-1. Lists `os/<arch>/` from Store
-2. Downloads each `*.apk` into a scratch directory (not the serving path / `DATA_DIR` tree)
-3. Runs `melange index -o APKINDEX.tar.gz -a <arch> --signing-key $SIGNING_KEY *.apk`
-4. Puts `os/<arch>/APKINDEX.tar.gz` (S3 `Cache-Control: no-store`; `.apk` objects are immutable)
-5. Removes the scratch directory
+**PUT:** scratch gets only the new `.apk` plus the current `os/<arch>/APKINDEX.tar.gz` (if any). Then:
 
-The image copies `melange` from `cgr.dev/chainguard/melange`. `scripts/reindex.sh` documents the same command for operators who keep a local tree.
+```bash
+# first package for the arch
+melange index -o APKINDEX.tar.gz -a <arch> --signing-key $SIGNING_KEY new.apk
+
+# later publishes
+melange index -o APKINDEX.tar.gz -a <arch> --signing-key $SIGNING_KEY --merge --source APKINDEX.tar.gz new.apk
+```
+
+**DELETE:** download the current index only, drop that filename from `APKINDEX`, and re-sign with `melange sign-index --signing-key $SIGNING_KEY --force APKINDEX.tar.gz`. Other `.apk` objects stay in the Store and are not downloaded.
+
+Scratch is removed afterwards. Index objects get `Cache-Control: no-store`; `.apk` objects are immutable. A full-tree List+download is a logged fallback only if the installed `melange` cannot `--merge` (old binary).
+
+The image copies `melange` from `cgr.dev/chainguard/melange`. `scripts/reindex.sh` is an operator full-tree repair for a local directory — not the default publish path.
 
 Alpine `apk index` + `abuild-sign` would also produce a valid APKv2 index; this repo prefers `melange` to match North-Lab/builds.
 
