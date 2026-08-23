@@ -1,0 +1,102 @@
+package main
+
+import (
+	"fmt"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+var (
+	archRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`)
+	apkRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*\.apk$`)
+	signRe = regexp.MustCompile(`^\.SIGN\.[A-Za-z0-9._-]+$`)
+)
+
+func allowedArch(arch string) bool {
+	if arch == "" || strings.Contains(arch, "/") || strings.Contains(arch, `\`) {
+		return false
+	}
+	if arch == "." || arch == ".." || strings.Contains(arch, "..") {
+		return false
+	}
+	return archRe.MatchString(arch)
+}
+
+func allowedFilename(name string) bool {
+	if name == "" || strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	if name == "." || name == ".." || strings.Contains(name, "..") {
+		return false
+	}
+	if name == "APKINDEX.tar.gz" {
+		return true
+	}
+	return apkRe.MatchString(name) || signRe.MatchString(name)
+}
+
+// resolveOSPath maps arch + filename onto dataDir/os/<arch>/<name>.
+func resolveOSPath(dataDir, arch, name string) (string, error) {
+	if !allowedArch(arch) {
+		return "", fmt.Errorf("invalid architecture %q", arch)
+	}
+	if !allowedFilename(name) {
+		return "", fmt.Errorf("invalid filename %q", name)
+	}
+	root, err := filepath.Abs(filepath.Join(dataDir, "os"))
+	if err != nil {
+		return "", err
+	}
+	dest, err := filepath.Abs(filepath.Join(root, arch, name))
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(root, dest)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return "", fmt.Errorf("path traversal")
+	}
+	return dest, nil
+}
+
+// archiveDest parses a path inside an uploaded archive.
+// Supported layouts:
+//
+//	packages/<arch>/<file>
+//	<arch>/<file>
+//	<file>                (requires defaultArch)
+func archiveDest(dataDir, name, defaultArch string) (dest string, ok bool, err error) {
+	name = strings.ReplaceAll(name, `\`, "/")
+	name = strings.TrimPrefix(name, "./")
+	if name == "" || strings.HasSuffix(name, "/") {
+		return "", false, nil
+	}
+	base := path.Base(name)
+	if base == ".DS_Store" || strings.HasPrefix(name, "__MACOSX/") {
+		return "", false, nil
+	}
+	if strings.Contains(name, "..") {
+		return "", false, fmt.Errorf("path traversal: %s", name)
+	}
+	parts := strings.Split(name, "/")
+	switch {
+	case len(parts) >= 3 && parts[0] == "packages" && allowedArch(parts[1]) && allowedFilename(parts[len(parts)-1]):
+		if len(parts) != 3 {
+			return "", false, fmt.Errorf("nested path not allowed: %s", name)
+		}
+		dest, err = resolveOSPath(dataDir, parts[1], parts[2])
+		return dest, err == nil, err
+	case len(parts) == 2 && allowedArch(parts[0]) && allowedFilename(parts[1]):
+		dest, err = resolveOSPath(dataDir, parts[0], parts[1])
+		return dest, err == nil, err
+	case len(parts) == 1 && defaultArch != "" && allowedFilename(parts[0]):
+		dest, err = resolveOSPath(dataDir, defaultArch, parts[0])
+		return dest, err == nil, err
+	default:
+		if allowedFilename(base) {
+			return "", false, fmt.Errorf("cannot place %q (pass ?arch= or include an arch directory)", name)
+		}
+		return "", false, nil
+	}
+}

@@ -1,0 +1,4 @@
+.env
+/data
+/apk-repo
+*.exe

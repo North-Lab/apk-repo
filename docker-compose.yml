@@ -1,0 +1,16 @@
+services:
+  apk-repo:
+    build: .
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      PORT: "8080"
+      PUBLISH_TOKEN: ${PUBLISH_TOKEN:-}
+      DATA_DIR: /data
+      BUNDLED_KEY: /usr/share/apk-repo/melange.rsa.pub
+    volumes:
+      - apk-data:/data
+    restart: unless-stopped
+
+volumes:
+  apk-data:
