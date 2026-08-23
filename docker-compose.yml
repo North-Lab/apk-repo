@@ -39,6 +39,9 @@ services:
   apk-repo:
     build: .
     ports:
+      # Local HTTP (AUTO_HTTPS=off): host PORT → container 8080 (full repo).
+      # Production TLS: publish host 20443 → container 443 for clients.
+      # 8080 is in-container health only (do not publish); see healthcheck.
       - "${PORT:-8080}:8080"
     environment:
       PORT: "8080"

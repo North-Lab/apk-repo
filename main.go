@@ -43,9 +43,14 @@ func main() {
 	}
 
 	listen := caddyListenAddr(port, domain, autoHTTPS)
+	healthListen := ""
+	if autoHTTPS {
+		healthListen = healthListenAddr(port)
+	}
 	cfToken := cloudflareTokenFromEnv()
 	if err := startCaddy(s, caddyListenOpts{
 		Listen:          listen,
+		HealthListen:    healthListen,
 		Domain:          domain,
 		AutoHTTPS:       autoHTTPS,
 		DataDir:         dataDir,
@@ -58,6 +63,7 @@ func main() {
 	log.Info("listening",
 		"via", "caddy",
 		"addr", listen,
+		"health_addr", healthListen,
 		"domain", domain,
 		"auto_https", autoHTTPS,
 		"dns01_cloudflare", autoHTTPS && domain != "" && cfToken != "",
