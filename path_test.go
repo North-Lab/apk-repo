@@ -75,7 +75,8 @@ func TestArchiveDest(t *testing.T) {
 		wantSuffix string
 	}{
 		{"packages/x86_64/foo.apk", "", true, filepath.Join("os", "x86_64", "foo.apk")},
-		{"x86_64/APKINDEX.tar.gz", "", true, filepath.Join("os", "x86_64", "APKINDEX.tar.gz")},
+		{"x86_64/APKINDEX.tar.gz", "", false, ""},
+		{"packages/x86_64/APKINDEX.tar.gz", "", false, ""},
 		{"foo.apk", "x86_64", true, filepath.Join("os", "x86_64", "foo.apk")},
 		{"foo.apk", "", false, ""},
 		{"../x86_64/foo.apk", "", false, ""},

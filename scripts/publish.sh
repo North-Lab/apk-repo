@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Upload a local packages/<arch>/ tree (or a single arch directory) to apk-repo.
-# CI in North-Lab/builds should call this after `melange index` — this script
-# does not sign or rebuild APKINDEX.
+# Upload *.apk files from a local packages/<arch>/ tree to apk-repo.
+# Do not upload APKINDEX.tar.gz — the server rebuilds a full signed index
+# from every .apk currently on disk for that arch.
 set -euo pipefail
 
 usage() {
@@ -10,7 +10,9 @@ Usage: publish.sh [packages-dir]
 
 packages-dir may be:
   packages/           directory of arch folders (x86_64, aarch64, ...)
-  packages/x86_64     a single arch folder of .apk + APKINDEX.tar.gz
+  packages/x86_64     a single arch folder of .apk files
+
+Only *.apk files are uploaded. APKINDEX.tar.gz is ignored (the server owns it).
 
 Environment:
   REPO_URL        repository base URL (default http://127.0.0.1:${PORT:-8080})
@@ -38,13 +40,6 @@ if [[ ! -d "$SRC" ]]; then
   exit 1
 fi
 
-is_allowed() {
-  local name="$1"
-  [[ "$name" == "APKINDEX.tar.gz" ]] && return 0
-  [[ "$name" == *.apk ]] && return 0
-  return 1
-}
-
 is_arch_name() {
   local arch="$1"
   [[ "$arch" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]]
@@ -67,49 +62,43 @@ upload_arch_dir() {
   local arch="$1"
   local dir="$2"
   local file name
-  local -a apks indexes
+  local -a apks
   apks=()
-  indexes=()
 
   shopt -s nullglob
+  for file in "$dir"/*.apk; do
+    [[ -f "$file" ]] || continue
+    apks+=("$file")
+  done
   for file in "$dir"/*; do
     [[ -f "$file" ]] || continue
     name="$(basename "$file")"
-    if ! is_allowed "$name"; then
+    if [[ "$name" == "APKINDEX.tar.gz" ]]; then
+      echo "skip $name (server owns the index)" >&2
+    elif [[ "$name" != *.apk ]]; then
       echo "skip $name" >&2
-      continue
     fi
-    case "$name" in
-      APKINDEX.tar.gz) indexes+=("$file") ;;
-      *) apks+=("$file") ;;
-    esac
   done
   shopt -u nullglob
 
-  if [[ ${#apks[@]} -eq 0 && ${#indexes[@]} -eq 0 ]]; then
-    echo "publish.sh: no package files in $dir" >&2
+  if [[ ${#apks[@]} -eq 0 ]]; then
+    echo "publish.sh: no .apk files in $dir" >&2
     return 1
   fi
 
   for file in "${apks[@]}"; do
     upload_file "$arch" "$file"
   done
-  # Index last so clients do not see a new APKINDEX without its apks.
-  # Signature is inside APKINDEX.tar.gz (gzip prefix); no sidecar .SIGN files.
-  for file in "${indexes[@]}"; do
-    upload_file "$arch" "$file"
-  done
 }
 
-# Single arch dir (contains .apk / APKINDEX) vs a packages/ tree of arch dirs.
-has_package_file=0
+has_apk=0
 shopt -s nullglob
-for file in "$SRC"/*.apk "$SRC"/APKINDEX.tar.gz; do
-  [[ -f "$file" ]] && has_package_file=1 && break
+for file in "$SRC"/*.apk; do
+  [[ -f "$file" ]] && has_apk=1 && break
 done
 shopt -u nullglob
 
-if [[ "$has_package_file" -eq 1 ]]; then
+if [[ "$has_apk" -eq 1 ]]; then
   arch="$(basename "$SRC")"
   if ! is_arch_name "$arch"; then
     echo "publish.sh: $arch is not a valid architecture name" >&2

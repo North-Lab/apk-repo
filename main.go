@@ -21,6 +21,8 @@ func main() {
 		DataDir:    dataDir,
 		Token:      os.Getenv("PUBLISH_TOKEN"),
 		BundledKey: findBundledKey(),
+		SigningKey: os.Getenv("SIGNING_KEY"),
+		MelangeBin: getenv("MELANGE_BIN", "melange"),
 		MaxUpload:  envInt64("MAX_UPLOAD_BYTES", defaultMaxUpload),
 		Logger:     log,
 	})

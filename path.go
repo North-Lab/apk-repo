@@ -84,7 +84,8 @@ func archiveDest(dataDir, name, defaultArch string) (dest string, ok bool, err e
 		return "", false, nil
 	}
 	base := path.Base(name)
-	if base == ".DS_Store" || strings.HasPrefix(name, "__MACOSX/") || isSignSidecar(base) {
+	if base == ".DS_Store" || base == "APKINDEX.tar.gz" || strings.HasPrefix(name, "__MACOSX/") || isSignSidecar(base) {
+		// Server owns the published index; CI archives must not overwrite it.
 		return "", false, nil
 	}
 	if strings.Contains(name, "..") {

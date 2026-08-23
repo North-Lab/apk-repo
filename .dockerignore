@@ -2,4 +2,5 @@
 .env
 data
 /apk-repo
+/secrets
 *.exe

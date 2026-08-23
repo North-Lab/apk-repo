@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 const (
@@ -21,7 +22,12 @@ const (
 	pubKeyName       = "melange.rsa.pub"
 )
 
-var errConflict = errors.New("package already exists with different contents")
+var (
+	errConflict      = errors.New("package already exists with different contents")
+	errNoSigningKey  = errors.New("SIGNING_KEY is not configured; the server cannot rebuild APKINDEX")
+	errIndexOwned    = errors.New("the server owns APKINDEX.tar.gz; upload .apk files only")
+	errIndexOwnedDel = errors.New("the server owns APKINDEX.tar.gz; delete .apk files only")
+)
 
 type storeOutcome int
 
@@ -34,6 +40,9 @@ type Config struct {
 	DataDir    string
 	Token      string
 	BundledKey string
+	SigningKey string // path to PKCS#1 or PKCS#8 RSA PEM (same as North-Lab/builds)
+	MelangeBin string
+	Indexer    Indexer
 	MaxUpload  int64
 	Logger     *slog.Logger
 }
@@ -43,6 +52,9 @@ type Server struct {
 	tokenHash  [sha256.Size]byte
 	tokenSet   bool
 	bundledKey string
+	signingKey string
+	indexer    Indexer
+	archLocks  sync.Map // arch -> *sync.Mutex
 	maxUpload  int64
 	log        *slog.Logger
 }
@@ -60,9 +72,15 @@ func NewServer(cfg Config) (*Server, error) {
 	if err := os.MkdirAll(filepath.Join(cfg.DataDir, "os"), 0o755); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
+	idx := cfg.Indexer
+	if idx == nil {
+		idx = MelangeIndexer{Bin: cfg.MelangeBin}
+	}
 	s := &Server{
 		dataDir:    cfg.DataDir,
 		bundledKey: cfg.BundledKey,
+		signingKey: strings.TrimSpace(cfg.SigningKey),
+		indexer:    idx,
 		maxUpload:  cfg.MaxUpload,
 		log:        cfg.Logger,
 	}
@@ -173,13 +191,14 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	var b strings.Builder
 	b.WriteString("<!doctype html><meta charset=utf-8><title>North-Lab APK repo</title>")
 	b.WriteString("<h1>North-Lab APK repository</h1>")
-	b.WriteString("<p>Dumb HTTP store for Wolfi-style packages signed by North-Lab/builds. This server does not sign or rebuild indexes.</p>")
+	b.WriteString("<p>HTTP store for Wolfi-style packages signed by North-Lab/builds. After each successful <code>.apk</code> PUT or DELETE the server rebuilds a full signed <code>APKINDEX.tar.gz</code> from every package on disk for that arch. Do not upload an index from CI.</p>")
 	b.WriteString("<ul>")
 	b.WriteString("<li>Public GET <code>/os/&lt;arch&gt;/…</code> and <code>/os/melange.rsa.pub</code></li>")
-	b.WriteString("<li>Authenticated PUT/DELETE (Bearer <code>PUBLISH_TOKEN</code>)</li>")
-	b.WriteString("<li>Optional <code>POST /publish</code> of a packages/ archive</li>")
+	b.WriteString("<li>Authenticated PUT/DELETE of <code>.apk</code> files (Bearer <code>PUBLISH_TOKEN</code>)</li>")
+	b.WriteString("<li>Optional <code>POST /publish</code> of a packages/ archive (<code>.apk</code> only)</li>")
 	b.WriteString("</ul>")
 	fmt.Fprintf(&b, "<p>Public key present: <strong>%t</strong></p>", hasKey)
+	fmt.Fprintf(&b, "<p>Signing key configured: <strong>%t</strong></p>", s.signingKeyReady())
 	b.WriteString("<p>Architectures:</p><ul>")
 	if len(arches) == 0 {
 		b.WriteString("<li><em>empty — publish an arch directory to populate /os</em></li>")
@@ -263,13 +282,30 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAuth(w, r) {
 		return
 	}
-	dest, err := resolveOSPath(s.dataDir, r.PathValue("arch"), r.PathValue("name"))
+	name := r.PathValue("name")
+	if name == "APKINDEX.tar.gz" {
+		http.Error(w, errIndexOwned.Error()+"\n", http.StatusBadRequest)
+		return
+	}
+	if !s.requireSigningKey(w) {
+		return
+	}
+	dest, err := resolveOSPath(s.dataDir, r.PathValue("arch"), name)
 	if err != nil {
 		http.Error(w, err.Error()+"\n", http.StatusBadRequest)
 		return
 	}
-	outcome, err := s.writeFile(dest, r.Body, isAPK(r.PathValue("name")))
+	arch := r.PathValue("arch")
+	unlock := s.lockArch(arch)
+	defer unlock()
+
+	outcome, err := s.writeFile(dest, r.Body, isAPK(name))
 	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	// Reindex even on identical bytes so a previous failed rebuild can heal.
+	if err := s.reindex(arch); err != nil {
 		s.writeError(w, err)
 		return
 	}
@@ -285,11 +321,23 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAuth(w, r) {
 		return
 	}
-	dest, err := resolveOSPath(s.dataDir, r.PathValue("arch"), r.PathValue("name"))
+	name := r.PathValue("name")
+	if name == "APKINDEX.tar.gz" {
+		http.Error(w, errIndexOwnedDel.Error()+"\n", http.StatusBadRequest)
+		return
+	}
+	if !s.requireSigningKey(w) {
+		return
+	}
+	dest, err := resolveOSPath(s.dataDir, r.PathValue("arch"), name)
 	if err != nil {
 		http.Error(w, err.Error()+"\n", http.StatusBadRequest)
 		return
 	}
+	arch := r.PathValue("arch")
+	unlock := s.lockArch(arch)
+	defer unlock()
+
 	if err := os.Remove(dest); err != nil {
 		if os.IsNotExist(err) {
 			http.NotFound(w, r)
@@ -298,12 +346,19 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error\n", http.StatusInternalServerError)
 		return
 	}
+	if err := s.reindex(arch); err != nil {
+		s.writeError(w, err)
+		return
+	}
 	s.log.Info("deleted", "path", dest)
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAuth(w, r) {
+		return
+	}
+	if !s.requireSigningKey(w) {
 		return
 	}
 	arch := r.URL.Query().Get("arch")
@@ -317,9 +372,65 @@ func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, err)
 		return
 	}
+	for _, a := range uniqueArches(uploaded) {
+		unlock := s.lockArch(a)
+		err := s.reindex(a)
+		unlock()
+		if err != nil {
+			s.writeError(w, err)
+			return
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(map[string]any{"uploaded": uploaded})
+}
+
+func (s *Server) lockArch(arch string) func() {
+	v, _ := s.archLocks.LoadOrStore(arch, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (s *Server) signingKeyReady() bool {
+	return s.signingKey != "" && fileExists(s.signingKey)
+}
+
+func (s *Server) requireSigningKey(w http.ResponseWriter) bool {
+	if s.signingKeyReady() {
+		return true
+	}
+	http.Error(w, errNoSigningKey.Error()+"\n", http.StatusServiceUnavailable)
+	return false
+}
+
+func (s *Server) reindex(arch string) error {
+	if !s.signingKeyReady() {
+		return errNoSigningKey
+	}
+	dir := filepath.Join(s.dataDir, "os", arch)
+	dest := filepath.Join(dir, "APKINDEX.tar.gz")
+	return s.indexer.Rebuild(arch, dir, s.signingKey, dest)
+}
+
+func uniqueArches(uploaded []string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, p := range uploaded {
+		p = strings.Trim(filepath.ToSlash(p), "/")
+		parts := strings.Split(p, "/")
+		if len(parts) < 3 || parts[0] != "os" {
+			continue
+		}
+		arch := parts[1]
+		if _, ok := seen[arch]; ok {
+			continue
+		}
+		seen[arch] = struct{}{}
+		out = append(out, arch)
+	}
+	return out
 }
 
 func (s *Server) writeFile(dest string, body io.Reader, immutable bool) (storeOutcome, error) {
@@ -417,6 +528,10 @@ func (s *Server) writeError(w http.ResponseWriter, err error) {
 		http.NotFound(w, nil)
 	case errors.Is(err, errConflict):
 		http.Error(w, "apk already exists with different contents; bump epoch to replace\n", http.StatusConflict)
+	case errors.Is(err, errNoSigningKey):
+		http.Error(w, err.Error()+"\n", http.StatusServiceUnavailable)
+	case errors.Is(err, errIndexOwned), errors.Is(err, errIndexOwnedDel):
+		http.Error(w, err.Error()+"\n", http.StatusBadRequest)
 	default:
 		msg := err.Error()
 		if strings.Contains(msg, "invalid") || strings.Contains(msg, "traversal") || strings.Contains(msg, "cannot place") {

@@ -8,8 +8,13 @@ services:
       PUBLISH_TOKEN: ${PUBLISH_TOKEN:-}
       DATA_DIR: /data
       BUNDLED_KEY: /usr/share/apk-repo/melange.rsa.pub
+      SIGNING_KEY: /secrets/melange.rsa
+      MELANGE_BIN: /usr/bin/melange
     volumes:
       - apk-data:/data
+      # Same RSA private key as North-Lab/builds (MELANGE_SIGNING_KEY / melange.rsa).
+      # Create this file before `compose up` — a missing bind-mount source becomes a directory.
+      - ${SIGNING_KEY_FILE:-./secrets/melange.rsa}:/secrets/melange.rsa:ro
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]

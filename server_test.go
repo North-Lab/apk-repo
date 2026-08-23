@@ -23,10 +23,16 @@ func testServer(t *testing.T) (*Server, http.Handler) {
 	if err := os.WriteFile(key, []byte("-----BEGIN PUBLIC KEY-----\ntest\n-----END PUBLIC KEY-----\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	sign := filepath.Join(dir, "melange.rsa")
+	if err := os.WriteFile(sign, []byte("dummy-signing-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	s, err := NewServer(Config{
 		DataDir:    dir,
 		Token:      testToken,
 		BundledKey: key,
+		SigningKey: sign,
+		Indexer:    FakeIndexer{},
 		MaxUpload:  1 << 20,
 	})
 	if err != nil {
@@ -67,17 +73,16 @@ func TestPublicKeyAndEmptyRepo(t *testing.T) {
 
 func TestPutRequiresToken(t *testing.T) {
 	_, h := testServer(t)
-	body := bytes.NewBufferString("dummy-index")
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPut, "/os/x86_64/APKINDEX.tar.gz", body)
+	req := httptest.NewRequest(http.MethodPut, "/os/x86_64/foo.apk", bytes.NewBufferString("apk"))
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("no token: got %d", rec.Code)
 	}
 
 	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodPut, "/os/x86_64/APKINDEX.tar.gz", bytes.NewBufferString("dummy-index"))
+	req = httptest.NewRequest(http.MethodPut, "/os/x86_64/foo.apk", bytes.NewBufferString("apk"))
 	req.Header.Set("Authorization", "Bearer wrong")
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
@@ -85,7 +90,7 @@ func TestPutRequiresToken(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodPut, "/os/x86_64/APKINDEX.tar.gz", bytes.NewBufferString("INDEX"))
+	req = httptest.NewRequest(http.MethodPut, "/os/x86_64/foo.apk", bytes.NewBufferString("apk"))
 	req.Header.Set("Authorization", "Bearer "+testToken)
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
@@ -95,9 +100,9 @@ func TestPutRequiresToken(t *testing.T) {
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("get index %d", rec.Code)
+		t.Fatalf("get rebuilt index %d", rec.Code)
 	}
-	if rec.Body.String() != "INDEX" {
+	if !strings.Contains(rec.Body.String(), "foo.apk") {
 		t.Fatalf("index body %q", rec.Body.String())
 	}
 	if rec.Header().Get("Cache-Control") != "no-store" {
@@ -191,8 +196,15 @@ func TestPublishTarAndZipSlip(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
-	if rec.Code != http.StatusOK || rec.Body.String() != "index-bytes" {
-		t.Fatalf("served index %d %q", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("served rebuilt index %d %q", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "demo-1.0-r0.apk") {
+		t.Fatalf("rebuilt index missing apk: %q", body)
+	}
+	if strings.Contains(body, "index-bytes") {
+		t.Fatalf("uploaded APKINDEX was stored instead of rebuilt: %q", body)
 	}
 
 	// zip-slip must not write outside os/
@@ -243,25 +255,136 @@ func TestAPKOverwriteConflict(t *testing.T) {
 		t.Fatalf("changed put: %d %s", rec.Code, rec.Body.String())
 	}
 
-	idx := httptest.NewRequest(http.MethodPut, "/os/x86_64/APKINDEX.tar.gz", bytes.NewBufferString("index-1"))
-	idx.Header.Set("Authorization", "Bearer "+testToken)
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, idx)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("index put: %d", rec.Code)
-	}
-	idx = httptest.NewRequest(http.MethodPut, "/os/x86_64/APKINDEX.tar.gz", bytes.NewBufferString("index-2"))
-	idx.Header.Set("Authorization", "Bearer "+testToken)
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, idx)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("index replace should be allowed: %d %s", rec.Code, rec.Body.String())
-	}
-
-	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/unrar-7.1.6-r0.apk", nil))
 	if rec.Header().Get("Cache-Control") != "public, max-age=31536000, immutable" {
 		t.Fatalf("apk cache-control %q", rec.Header().Get("Cache-Control"))
+	}
+}
+
+func TestFullIndexAfterSequentialPutsAndDelete(t *testing.T) {
+	_, h := testServer(t)
+	put := func(name, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, "/os/x86_64/"+name, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := put("alpha-1.0-r0.apk", "alpha"); rec.Code != http.StatusCreated {
+		t.Fatalf("put alpha: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := put("beta-2.0-r0.apk", "beta"); rec.Code != http.StatusCreated {
+		t.Fatalf("put beta: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("index after two puts: %d", rec.Code)
+	}
+	idx := rec.Body.String()
+	if !strings.Contains(idx, "alpha-1.0-r0.apk") || !strings.Contains(idx, "beta-2.0-r0.apk") {
+		t.Fatalf("index should list both apks, got %q", idx)
+	}
+
+	del := httptest.NewRequest(http.MethodDelete, "/os/x86_64/alpha-1.0-r0.apk", nil)
+	del.Header.Set("Authorization", "Bearer "+testToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, del)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete alpha: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("index after delete: %d", rec.Code)
+	}
+	idx = rec.Body.String()
+	if strings.Contains(idx, "alpha-1.0-r0.apk") {
+		t.Fatalf("deleted apk still in index: %q", idx)
+	}
+	if !strings.Contains(idx, "beta-2.0-r0.apk") {
+		t.Fatalf("remaining apk missing from index: %q", idx)
+	}
+}
+
+func TestPutIndexRejected(t *testing.T) {
+	_, h := testServer(t)
+	req := httptest.NewRequest(http.MethodPut, "/os/x86_64/APKINDEX.tar.gz", bytes.NewBufferString("rogue-index"))
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT index: got %d want 400; body %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "server owns") {
+		t.Fatalf("error should say the server owns the index: %s", rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("rejected index PUT must not store a file, got %d", rec.Code)
+	}
+
+	del := httptest.NewRequest(http.MethodDelete, "/os/x86_64/APKINDEX.tar.gz", nil)
+	del.Header.Set("Authorization", "Bearer "+testToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, del)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("DELETE index: got %d want 400", rec.Code)
+	}
+}
+
+func TestPublishWithoutSigningKeyFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "bundled.pub")
+	if err := os.WriteFile(key, []byte("-----BEGIN PUBLIC KEY-----\ntest\n-----END PUBLIC KEY-----\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewServer(Config{
+		DataDir:    dir,
+		Token:      testToken,
+		BundledKey: key,
+		Indexer:    FakeIndexer{},
+		MaxUpload:  1 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := s.Handler()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/melange.rsa.pub", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET pubkey without signing key: %d", rec.Code)
+	}
+
+	put := httptest.NewRequest(http.MethodPut, "/os/x86_64/foo.apk", bytes.NewBufferString("apk"))
+	put.Header.Set("Authorization", "Bearer "+testToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, put)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("PUT without SIGNING_KEY: got %d want 503; body %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "SIGNING_KEY") {
+		t.Fatalf("503 body should mention SIGNING_KEY: %s", rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/foo.apk", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("failed-closed PUT must not store the apk, got %d", rec.Code)
+	}
+
+	del := httptest.NewRequest(http.MethodDelete, "/os/x86_64/foo.apk", nil)
+	del.Header.Set("Authorization", "Bearer "+testToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, del)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("DELETE without SIGNING_KEY: got %d want 503", rec.Code)
 	}
 }
 
