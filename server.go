@@ -17,6 +17,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -503,6 +504,15 @@ func (s *Server) existingSHA(ctx context.Context, key string, info ObjectInfo) (
 }
 
 func (s *Server) serveObject(w http.ResponseWriter, r *http.Request, key, ctype, cache string) {
+	// S3: pass Range through to GetObject. Do not download the whole object
+	// just to slice it. FS/mem fall through to a seekable Get + ServeContent.
+	if strings.TrimSpace(r.Header.Get("Range")) != "" {
+		if rg, ok := s.store.(rangeGetter); ok {
+			s.serveObjectRange(w, r, key, ctype, cache, rg)
+			return
+		}
+	}
+
 	rc, info, err := s.store.Get(r.Context(), key)
 	if err != nil {
 		if errors.Is(err, errNotFound) {
@@ -513,6 +523,60 @@ func (s *Server) serveObject(w http.ResponseWriter, r *http.Request, key, ctype,
 		return
 	}
 	defer rc.Close()
+	s.setObjectHeaders(w, info, ctype, cache)
+	w.Header().Set("Accept-Ranges", "bytes")
+
+	if seeker, ok := rc.(io.ReadSeeker); ok {
+		var mod time.Time
+		if f, ok := rc.(*os.File); ok {
+			if st, err := f.Stat(); err == nil {
+				mod = st.ModTime()
+			}
+		}
+		http.ServeContent(w, r, path.Base(key), mod, seeker)
+		return
+	}
+
+	if info.Size > 0 {
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", info.Size))
+	}
+	_, _ = io.Copy(w, rc)
+}
+
+func (s *Server) serveObjectRange(w http.ResponseWriter, r *http.Request, key, ctype, cache string, rg rangeGetter) {
+	rc, info, contentRange, err := rg.GetRange(r.Context(), key, r.Header.Get("Range"))
+	if err != nil {
+		if errors.Is(err, errNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		if errors.Is(err, errUnsatisfiableRange) {
+			w.Header().Set("Accept-Ranges", "bytes")
+			if info.Size > 0 {
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", info.Size))
+			}
+			http.Error(w, "range not satisfiable\n", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		http.Error(w, "internal error\n", http.StatusInternalServerError)
+		return
+	}
+	defer rc.Close()
+	s.setObjectHeaders(w, info, ctype, cache)
+	w.Header().Set("Accept-Ranges", "bytes")
+	if contentRange != "" {
+		w.Header().Set("Content-Range", contentRange)
+		if start, end, _, ok := parseContentRange(contentRange); ok {
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", end-start+1))
+		}
+		w.WriteHeader(http.StatusPartialContent)
+	} else if info.Size > 0 {
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", info.Size))
+	}
+	_, _ = io.Copy(w, rc)
+}
+
+func (s *Server) setObjectHeaders(w http.ResponseWriter, info ObjectInfo, ctype, cache string) {
 	if info.ContentType != "" {
 		ctype = info.ContentType
 	}
@@ -525,10 +589,6 @@ func (s *Server) serveObject(w http.ResponseWriter, r *http.Request, key, ctype,
 	if cache != "" {
 		w.Header().Set("Cache-Control", cache)
 	}
-	if info.Size > 0 {
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", info.Size))
-	}
-	_, _ = io.Copy(w, rc)
 }
 
 func (s *Server) listArches() ([]string, error) {

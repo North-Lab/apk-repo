@@ -33,8 +33,13 @@ func (s *MemStore) Get(_ context.Context, key string) (io.ReadCloser, ObjectInfo
 	if !ok {
 		return nil, ObjectInfo{}, errNotFound
 	}
-	return io.NopCloser(bytes.NewReader(obj.body)), obj.info, nil
+	return byteBody{bytes.NewReader(obj.body)}, obj.info, nil
 }
+
+// byteBody is a seekable in-memory object so http.ServeContent can honor Range.
+type byteBody struct{ *bytes.Reader }
+
+func (byteBody) Close() error { return nil }
 
 func (s *MemStore) Head(_ context.Context, key string) (ObjectInfo, error) {
 	s.mu.RLock()

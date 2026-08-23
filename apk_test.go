@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"io"
 	"testing"
 )
 
@@ -14,6 +15,43 @@ func dummyAPK(pkgname, pkgver string) []byte {
 	out.Write(gzipTarFile(".PKGINFO", []byte(info)))
 	out.Write(gzipTarFile("", nil))
 	return out.Bytes()
+}
+
+// dummySignedAPK is APKv2 with signature + control + data gzip members.
+func dummySignedAPK(pkgname, pkgver, payload string) []byte {
+	info := "pkgname = " + pkgname + "\npkgver = " + pkgver + "\narch = x86_64\n"
+	var out bytes.Buffer
+	out.Write(gzipTarFile(".SIGN.RSA.melange.rsa.pub", []byte("fakesig")))
+	out.Write(gzipTarFile(".PKGINFO", []byte(info)))
+	out.Write(gzipTarFile("usr/bin/"+pkgname, []byte(payload)))
+	return out.Bytes()
+}
+
+func gzipMemberOffsets(data []byte) []int {
+	var offsets []int
+	rest := data
+	base := 0
+	for len(rest) >= 2 {
+		if rest[0] != 0x1f || rest[1] != 0x8b {
+			break
+		}
+		offsets = append(offsets, base)
+		br := bytes.NewReader(rest)
+		zr, err := gzip.NewReader(br)
+		if err != nil {
+			break
+		}
+		zr.Multistream(false)
+		_, _ = io.Copy(io.Discard, zr)
+		_ = zr.Close()
+		consumed := len(rest) - br.Len()
+		if consumed <= 0 {
+			break
+		}
+		rest = rest[consumed:]
+		base += consumed
+	}
+	return offsets
 }
 
 func gzipTarFile(name string, body []byte) []byte {

@@ -26,12 +26,22 @@ type PutOpts struct {
 }
 
 // Store is the object backend. Keys are os/<arch>/<filename> or os/melange.rsa.pub.
+//
+// GET Range: S3Store.GetRange passes the HTTP Range through to GetObject so a
+// byte slice does not download the whole object. FS and mem Get return a
+// seekable body so the server can use http.ServeContent.
 type Store interface {
 	Get(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error)
 	Head(ctx context.Context, key string) (ObjectInfo, error)
 	Put(ctx context.Context, key string, r io.Reader, size int64, opts PutOpts) error
 	Delete(ctx context.Context, key string) error
 	List(ctx context.Context, prefix string) ([]ObjectInfo, error)
+}
+
+// rangeGetter is implemented by backends that can fetch a byte slice remotely
+// (S3 GetObject Range). Optional; seekable Get bodies use http.ServeContent.
+type rangeGetter interface {
+	GetRange(ctx context.Context, key, byteRange string) (io.ReadCloser, ObjectInfo, string, error)
 }
 
 func storeKindFromEnv() (string, error) {

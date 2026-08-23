@@ -5,6 +5,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -88,6 +90,114 @@ func putIndex(h http.Handler, body []byte, token string) *httptest.ResponseRecor
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec
+}
+
+func TestGetAPKHonorsByteRange(t *testing.T) {
+	stores := []struct {
+		name  string
+		store func(t *testing.T) Store
+	}{
+		{"fs", func(t *testing.T) Store {
+			st, err := NewFSStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return st
+		}},
+		{"mem", func(t *testing.T) Store { return NewMemStore() }},
+		{"s3", func(t *testing.T) Store { return NewS3StoreWithClient(newFakeS3(), "apk-repo", "repo") }},
+	}
+	for _, tc := range stores {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := NewServer(Config{
+				DataDir:    t.TempDir(),
+				Token:      testToken,
+				BundledKey: writeTempPub(t),
+				Store:      tc.store(t),
+				MaxUpload:  1 << 20,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := s.Handler()
+			body := dummyAPK("foo", "1.0-r0")
+			if rec := putAPK(h, "foo-1.0-r0.apk", body, testToken); rec.Code != http.StatusCreated {
+				t.Fatalf("PUT: %d %s", rec.Code, rec.Body.String())
+			}
+
+			req := httptest.NewRequest(http.MethodGet, "/os/x86_64/foo-1.0-r0.apk", nil)
+			req.Header.Set("Range", "bytes=0-0")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusPartialContent {
+				t.Fatalf("Range GET: got %d want 206; body %q", rec.Code, rec.Body.String())
+			}
+			if rec.Body.Len() != 1 {
+				t.Fatalf("Range GET length %d want 1", rec.Body.Len())
+			}
+			if rec.Body.Bytes()[0] != body[0] {
+				t.Fatalf("Range GET byte %x want %x", rec.Body.Bytes()[0], body[0])
+			}
+			cr := rec.Header().Get("Content-Range")
+			if cr == "" {
+				t.Fatal("206 missing Content-Range")
+			}
+			if !strings.HasPrefix(cr, "bytes 0-0/") {
+				t.Fatalf("Content-Range %q", cr)
+			}
+			if rec.Header().Get("Accept-Ranges") != "bytes" {
+				t.Fatalf("Accept-Ranges %q", rec.Header().Get("Accept-Ranges"))
+			}
+
+			full := httptest.NewRecorder()
+			h.ServeHTTP(full, httptest.NewRequest(http.MethodGet, "/os/x86_64/foo-1.0-r0.apk", nil))
+			if full.Code != http.StatusOK {
+				t.Fatalf("full GET: %d", full.Code)
+			}
+			if full.Body.Len() != len(body) {
+				t.Fatalf("full GET length %d want %d", full.Body.Len(), len(body))
+			}
+			if !bytes.Equal(full.Body.Bytes(), body) {
+				t.Fatal("full GET body mismatch")
+			}
+			if full.Header().Get("Accept-Ranges") != "bytes" {
+				t.Fatalf("full GET Accept-Ranges %q", full.Header().Get("Accept-Ranges"))
+			}
+			if full.Header().Get("Content-Length") != fmt.Sprintf("%d", len(body)) {
+				t.Fatalf("full GET Content-Length %q", full.Header().Get("Content-Length"))
+			}
+		})
+	}
+}
+
+func TestGetAPKRangeDataTarballChecksum(t *testing.T) {
+	_, h := testServer(t)
+	apk := dummySignedAPK("unrar", "7.2.7-r1", "payload-for-data-tarball")
+	if rec := putAPK(h, "unrar-7.2.7-r1.apk", apk, testToken); rec.Code != http.StatusCreated {
+		t.Fatalf("PUT: %d %s", rec.Code, rec.Body.String())
+	}
+	offsets := gzipMemberOffsets(apk)
+	if len(offsets) < 2 {
+		t.Fatalf("expected concatenated gzip members, got %v", offsets)
+	}
+	dataStart := offsets[len(offsets)-1]
+	data := apk[dataStart:]
+	want := sha256.Sum256(data)
+
+	req := httptest.NewRequest(http.MethodGet, "/os/x86_64/unrar-7.2.7-r1.apk", nil)
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-", dataStart))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("data range: %d %s", rec.Code, rec.Body.String())
+	}
+	got := sha256.Sum256(rec.Body.Bytes())
+	if got != want {
+		t.Fatalf("ranged data sha256 %x want %x (start=%d len=%d)", got, want, dataStart, rec.Body.Len())
+	}
+	if rec.Header().Get("Content-Range") == "" {
+		t.Fatal("missing Content-Range on data tarball range")
+	}
 }
 
 func TestPutRequiresToken(t *testing.T) {
