@@ -37,6 +37,9 @@ func (apkRepoHandler) CaddyModule() caddy.ModuleInfo {
 	}
 }
 
+// ServeHTTP forwards the request unchanged, including Range and If-Range.
+// rules_apko/Bazel need those headers on GET /os/<arch>/*.apk so the handler
+// can return 206 Partial Content. Do not strip or rewrite them.
 func (h *apkRepoHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, _ caddyhttp.Handler) error {
 	if repoHandlerServer == nil {
 		return caddyhttp.Error(http.StatusServiceUnavailable, fmt.Errorf("apk-repo handler not ready"))

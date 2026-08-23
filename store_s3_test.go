@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -14,8 +16,9 @@ import (
 )
 
 type fakeS3 struct {
-	mu   sync.Mutex
-	data map[string]fakeObj
+	mu          sync.Mutex
+	data        map[string]fakeObj
+	lastRange *string
 }
 
 type fakeObj struct {
@@ -32,14 +35,29 @@ func newFakeS3() *fakeS3 {
 func (f *fakeS3) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lastRange = in.Range
 	obj, ok := f.data[aws.ToString(in.Key)]
 	if !ok {
 		return nil, errNotFound
 	}
-	n := int64(len(obj.body))
+	body := obj.body
+	full := int64(len(body))
+	n := full
+	var contentRange *string
+	if rng := aws.ToString(in.Range); rng != "" {
+		start, end, err := parseSingleByteRange(rng, full)
+		if err != nil {
+			return nil, fmt.Errorf("InvalidRange: %w", err)
+		}
+		body = body[start : end+1]
+		n = int64(len(body))
+		cr := contentRangeHeader(start, end, full)
+		contentRange = &cr
+	}
 	return &s3.GetObjectOutput{
-		Body:          io.NopCloser(bytes.NewReader(obj.body)),
+		Body:          io.NopCloser(bytes.NewReader(body)),
 		ContentLength: &n,
+		ContentRange:  contentRange,
 		ContentType:   aws.String(obj.ctype),
 		CacheControl:  aws.String(obj.cache),
 		Metadata:      obj.meta,
@@ -155,6 +173,40 @@ func TestS3StorePrefixAndMetadata(t *testing.T) {
 
 func TestS3StoreTwoApksIndex(t *testing.T) {
 	assertTwoApkIndex(t, NewS3StoreWithClient(newFakeS3(), "apk-repo", "repo"))
+}
+
+func TestS3StoreGetRangePassesThrough(t *testing.T) {
+	fake := newFakeS3()
+	st := NewS3StoreWithClient(fake, "apk-repo", "prod")
+	ctx := context.Background()
+	body := dummyAPK("s3pkg", "1.0-r0")
+	if err := st.Put(ctx, "os/x86_64/s3pkg-1.0-r0.apk", bytes.NewReader(body), int64(len(body)), PutOpts{}); err != nil {
+		t.Fatal(err)
+	}
+
+	rc, info, cr, err := st.GetRange(ctx, "os/x86_64/s3pkg-1.0-r0.apk", "bytes=0-0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(rc)
+	rc.Close()
+	if aws.ToString(fake.lastRange) != "bytes=0-0" {
+		t.Fatalf("GetObject Range = %q", aws.ToString(fake.lastRange))
+	}
+	if len(got) != 1 || got[0] != body[0] {
+		t.Fatalf("ranged body %x", got)
+	}
+	if info.Size != int64(len(body)) {
+		t.Fatalf("info.Size should be full object %d, got %d", len(body), info.Size)
+	}
+	if cr != contentRangeHeader(0, 0, int64(len(body))) {
+		t.Fatalf("Content-Range %q", cr)
+	}
+
+	_, _, _, err = st.GetRange(ctx, "os/x86_64/s3pkg-1.0-r0.apk", fmt.Sprintf("bytes=%d-%d", len(body), len(body)+8))
+	if !errors.Is(err, errUnsatisfiableRange) {
+		t.Fatalf("unsatisfiable: %v", err)
+	}
 }
 
 func TestS3StoreMissingIsNotFound(t *testing.T) {

@@ -147,6 +147,8 @@ Public (no auth):
 - `GET /os/` and `GET /os/<arch>/` — listings
 - `GET /os/<arch>/<filename>` — `.apk` and `APKINDEX.tar.gz`
 
+`.apk` GET honors HTTP `Range` (`Accept-Ranges: bytes`) and returns **206 Partial Content** with `Content-Range` so Bazel/rules_apko can hash the data tarball slice (`data.checksum`) instead of the whole signed file. A full GET is still **200** with the complete signed apk. `APKINDEX.tar.gz` Range is also honored when the store can serve it.
+
 `APKINDEX.tar.gz` is served with `Cache-Control: no-store`. `.apk` files are `public, max-age=31536000, immutable`.
 
 Authenticated (`Authorization: Bearer $PUBLISH_TOKEN`):

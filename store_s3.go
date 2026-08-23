@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"path"
 	"strings"
 
@@ -168,18 +169,42 @@ func (s *S3Store) logicalKey(full string) string {
 }
 
 func (s *S3Store) Get(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
-	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
+	rc, info, _, err := s.GetRange(ctx, key, "")
+	return rc, info, err
+}
+
+// GetRange passes Range through to S3 GetObject so a byte slice does not
+// download the whole object. contentRange is set for 206 responses.
+func (s *S3Store) GetRange(ctx context.Context, key, byteRange string) (io.ReadCloser, ObjectInfo, string, error) {
+	in := &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(s.fullKey(key)),
-	})
+	}
+	if byteRange != "" {
+		in.Range = aws.String(byteRange)
+	}
+	out, err := s.client.GetObject(ctx, in)
 	if err != nil {
 		if isS3NotFound(err) {
-			return nil, ObjectInfo{}, errNotFound
+			return nil, ObjectInfo{}, "", errNotFound
 		}
-		return nil, ObjectInfo{}, err
+		if isS3InvalidRange(err) {
+			info, headErr := s.Head(ctx, key)
+			if headErr != nil {
+				return nil, ObjectInfo{}, "", err
+			}
+			return nil, info, "", errUnsatisfiableRange
+		}
+		return nil, ObjectInfo{}, "", err
 	}
 	info := s.infoFromGet(key, out)
-	return out.Body, info, nil
+	cr := aws.ToString(out.ContentRange)
+	if cr != "" {
+		if _, _, total, ok := parseContentRange(cr); ok && total >= 0 {
+			info.Size = total
+		}
+	}
+	return out.Body, info, cr, nil
 }
 
 func (s *S3Store) Head(ctx context.Context, key string) (ObjectInfo, error) {
@@ -300,6 +325,29 @@ func metadataSHA256(meta map[string]string) string {
 		}
 	}
 	return ""
+}
+
+func isS3InvalidRange(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errUnsatisfiableRange) {
+		return true
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "InvalidRange", "InvalidRangeException":
+			return true
+		}
+	}
+	var httpErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &httpErr) && httpErr.HTTPStatusCode() == http.StatusRequestedRangeNotSatisfiable {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "invalidrange") ||
+		strings.Contains(msg, "unsatisfiable range")
 }
 
 func isS3NotFound(err error) bool {

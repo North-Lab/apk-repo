@@ -98,6 +98,27 @@ func TestCaddyServesGET(t *testing.T) {
 		t.Fatalf("apk cache-control %q", resp.Header.Get("Cache-Control"))
 	}
 
+	rangeReq, err := http.NewRequest(http.MethodGet, base+"/os/x86_64/one-1.0-r0.apk", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rangeReq.Header.Set("Range", "bytes=0-0")
+	resp, err = http.DefaultClient.Do(rangeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rangeBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("Caddy Range GET: %d (Range must not be stripped)", resp.StatusCode)
+	}
+	if len(rangeBody) != 1 || rangeBody[0] != wantAPK[0] {
+		t.Fatalf("Caddy Range GET body %x", rangeBody)
+	}
+	if resp.Header.Get("Content-Range") == "" || resp.Header.Get("Accept-Ranges") != "bytes" {
+		t.Fatalf("Caddy Range headers Content-Range=%q Accept-Ranges=%q", resp.Header.Get("Content-Range"), resp.Header.Get("Accept-Ranges"))
+	}
+
 	resp, err = http.Get(base + "/os/melange.rsa.pub")
 	if err != nil {
 		t.Fatal(err)
