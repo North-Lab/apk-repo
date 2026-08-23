@@ -1,5 +1,6 @@
-# Close PRs that come from forks. GitHub cannot disable forks on a public
-# repo; this is the supported way to reject outsider contributions.
+# Backup only: close PRs that come from forks. The security control is that
+# test.yaml has no pull_request trigger, so fork PRs never reach the
+# self-hosted runners. GitHub cannot disable forks on a public repo.
 #
 # pull_request_target runs in the base repo so GITHUB_TOKEN can close a fork
 # PR (pull_request cannot). Do not checkout the PR head or run tests here.
