@@ -9,9 +9,10 @@ jobs:
     runs-on:
       group: self-hosted
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: "1.25.1"
+          cache: false
       - name: Test
         run: go test -tags=nobadger,nomysql,nopgx ./...
