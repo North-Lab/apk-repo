@@ -191,7 +191,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	var b strings.Builder
 	b.WriteString("<!doctype html><meta charset=utf-8><title>North-Lab APK repo</title>")
 	b.WriteString("<h1>North-Lab APK repository</h1>")
-	b.WriteString("<p>HTTP store for Wolfi-style packages signed by North-Lab/builds. After each successful <code>.apk</code> PUT or DELETE the server rebuilds a full signed <code>APKINDEX.tar.gz</code> from every package on disk for that arch. Do not upload an index from CI.</p>")
+	b.WriteString("<p>HTTP store for Wolfi-style packages signed by North-Lab/builds. Traffic is served by in-process Caddy (one binary). After each successful <code>.apk</code> PUT or DELETE the server rebuilds a full signed <code>APKINDEX.tar.gz</code> from every package on disk for that arch. Do not upload an index from CI.</p>")
 	b.WriteString("<ul>")
 	b.WriteString("<li>Public GET <code>/os/&lt;arch&gt;/…</code> and <code>/os/melange.rsa.pub</code></li>")
 	b.WriteString("<li>Authenticated PUT/DELETE of <code>.apk</code> files (Bearer <code>PUBLISH_TOKEN</code>)</li>")

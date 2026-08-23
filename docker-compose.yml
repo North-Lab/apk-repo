@@ -10,6 +10,8 @@ services:
       BUNDLED_KEY: /usr/share/apk-repo/melange.rsa.pub
       SIGNING_KEY: /secrets/melange.rsa
       MELANGE_BIN: /usr/bin/melange
+      DOMAIN: ${DOMAIN:-}
+      AUTO_HTTPS: ${AUTO_HTTPS:-off}
     volumes:
       - apk-data:/data
       # Same RSA private key as North-Lab/builds (MELANGE_SIGNING_KEY / melange.rsa).

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"log/slog"
-	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
@@ -16,7 +15,11 @@ func main() {
 	slog.SetDefault(log)
 
 	dataDir := getenv("DATA_DIR", "data")
-	port := getenv("PORT", "8080")
+	port := listenPort(getenv("PORT", "8080"))
+	domain := os.Getenv("DOMAIN")
+	autoHTTPS := parseAutoHTTPS(domain, os.Getenv("AUTO_HTTPS"))
+	isolateCaddyHome(dataDir)
+
 	s, err := NewServer(Config{
 		DataDir:    dataDir,
 		Token:      os.Getenv("PUBLISH_TOKEN"),
@@ -31,27 +34,35 @@ func main() {
 		os.Exit(1)
 	}
 
-	srv := &http.Server{
-		Addr:              ":" + port,
-		Handler:           s.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
+	listen := caddyListenAddr(port, domain, autoHTTPS)
+	if err := startCaddy(s, caddyListenOpts{
+		Listen:    listen,
+		Domain:    domain,
+		AutoHTTPS: autoHTTPS,
+		DataDir:   dataDir,
+	}); err != nil {
+		log.Error("caddy failed to start", "err", err)
+		os.Exit(1)
 	}
+
+	log.Info("listening",
+		"via", "caddy",
+		"addr", listen,
+		"domain", domain,
+		"auto_https", autoHTTPS,
+		"data", dataDir,
+	)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
-	go func() {
-		log.Info("listening", "addr", srv.Addr, "data", dataDir)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Error("server exited", "err", err)
-			os.Exit(1)
-		}
-	}()
-
 	<-ctx.Done()
+
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_ = srv.Shutdown(shutdownCtx)
+	_ = shutdownCtx
+	if err := stopCaddy(); err != nil {
+		log.Error("caddy stop", "err", err)
+	}
 }
 
 func getenv(key, fallback string) string {

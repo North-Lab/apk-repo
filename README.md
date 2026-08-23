@@ -40,9 +40,9 @@ mkdir -p secrets
 docker compose up --build
 ```
 
-That serves an empty repo on `http://127.0.0.1:8080`. Persist packages in the `apk-data` volume.
+That serves an empty repo on `http://127.0.0.1:8080` through **in-process Caddy** (one binary, one image — not a sidecar). Persist packages in the `apk-data` volume.
 
-Put Caddy or nginx in front for TLS (the blog used nginx `autoindex` over the repo tree). This process is that webroot: public GET, token PUT. Do not use `--allow-untrusted`; clients install `melange.rsa.pub`.
+Local/dev is HTTP-only (`AUTO_HTTPS=off`). For TLS, set `DOMAIN` and `AUTO_HTTPS=on` so Caddy’s automatic HTTPS binds `:80`/`:443` and obtains a certificate. Do not use `--allow-untrusted`; clients install `melange.rsa.pub`.
 
 | Variable | Purpose |
 | --- | --- |
@@ -52,6 +52,8 @@ Put Caddy or nginx in front for TLS (the blog used nginx `autoindex` over the re
 | `SIGNING_KEY` | Path to the builds RSA private key (PKCS#1 PEM). Required for PUT/DELETE. Empty or missing → **503** on writes; GET still works |
 | `SIGNING_KEY_FILE` | Host path compose bind-mounts at `/secrets/melange.rsa` (default `./secrets/melange.rsa`) |
 | `MELANGE_BIN` | `melange` binary used to rebuild the index (default `/usr/bin/melange` in the image) |
+| `DOMAIN` | Hostname for automatic HTTPS (empty for local HTTP) |
+| `AUTO_HTTPS` | `on` / `off`. Default `on` when `DOMAIN` is set, `off` otherwise. Compose sets `off`. `on` without `DOMAIN` stays off. |
 
 No secrets belong in git. Keep this GitHub repository private. Never commit `secrets/melange.rsa`.
 
@@ -74,6 +76,17 @@ gh api repos/North-Lab/builds/contents/keys/melange.rsa.pub \
 The server signs `APKINDEX.tar.gz` with the **same** RSA key builds uses. Public filename stays `melange.rsa.pub` so `.SIGN.RSA.melange.rsa.pub` matches.
 
 Mount the private key via compose (read-only volume). Do not invent a new keypair. PKCS#1 PEM is what builds writes (`write-melange-key.sh`). PKCS#8 is accepted and converted to PKCS#1 the same way. Encrypted keys are rejected.
+
+## Caddy
+
+`apk-repo` imports [`github.com/caddyserver/caddy/v2`](https://github.com/caddyserver/caddy) and starts it from `main` with `caddy.Run`. A small `http.handlers.apk_repo` module serves the existing mux (GET `/os/**`, PUT/DELETE, auth, reindex). There is no separate `caddy`/`nginx` container.
+
+| Mode | Env | Listen |
+| --- | --- | --- |
+| Local / compose | `AUTO_HTTPS=off` (default when `DOMAIN` is empty) | `:${PORT}` (8080) HTTP |
+| Production TLS | `DOMAIN=apk.example.com` `AUTO_HTTPS=on` | `:443` HTTPS + `:80` for ACME / redirect |
+
+Certificates persist under `$DATA_DIR/caddy`. Publish `80` and `443` on the host when using TLS.
 
 ## HTTP API
 
@@ -178,8 +191,8 @@ Do not pass `--allow-untrusted`. The key filename in `/etc/apk/keys/` must stay 
 ## Develop
 
 ```bash
-go test ./...
-PUBLISH_TOKEN=dev SIGNING_KEY=./secrets/melange.rsa DATA_DIR=./data PORT=8080 go run .
+go test -tags=nobadger,nomysql,nopgx ./...
+PUBLISH_TOKEN=dev SIGNING_KEY=./secrets/melange.rsa DATA_DIR=./data PORT=8080 AUTO_HTTPS=off go run .
 ```
 
 Unit tests inject a fake indexer that writes a deterministic listing of every apk basename. `MelangeIndexArgs` and `scripts/reindex.sh` pin the real `melange index` command.
