@@ -166,7 +166,7 @@ CI owns merge+sign. After a successful main package build:
 3. Merge new package records into that catalog locally, sign with the builds key (`.SIGN.RSA.melange.rsa.pub`)
 4. PUT the CI-signed `APKINDEX.tar.gz`
 
-The host stores and serves those objects. It does not download other `.apk` files and does not run `melange index`. `scripts/reindex.sh` is an optional local helper if you have a signing key on an admin machine — not the production path.
+The host stores and serves those objects. It does not download other `.apk` files and does not run `melange index`.
 
 Alpine `apk index` + `abuild-sign` would also produce a valid APKv2 index; this repo prefers `melange` to match North-Lab/builds.
 
