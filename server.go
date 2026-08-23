@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
@@ -18,6 +19,15 @@ import (
 const (
 	defaultMaxUpload = 1 << 30 // 1 GiB
 	pubKeyName       = "melange.rsa.pub"
+)
+
+var errConflict = errors.New("package already exists with different contents")
+
+type storeOutcome int
+
+const (
+	storedCreated storeOutcome = iota
+	storedUnchanged
 )
 
 type Config struct {
@@ -68,13 +78,17 @@ func NewServer(cfg Config) (*Server, error) {
 	return s, nil
 }
 
+func (s *Server) publicKeyPath() string {
+	return filepath.Join(s.dataDir, "os", pubKeyName)
+}
+
 func (s *Server) seedPublicKey() error {
-	dest := filepath.Join(s.dataDir, pubKeyName)
+	dest := s.publicKeyPath()
 	if _, err := os.Stat(dest); err == nil {
 		return nil
 	}
 	if s.bundledKey == "" {
-		s.log.Warn("no public key in data dir and no BUNDLED_KEY; GET /melange.rsa.pub will 404 until one is dropped in")
+		s.log.Warn("no public key in data dir and no BUNDLED_KEY; GET /os/melange.rsa.pub will 404 until one is dropped in")
 		return nil
 	}
 	in, err := os.Open(s.bundledKey)
@@ -86,7 +100,10 @@ func (s *Server) seedPublicKey() error {
 		return err
 	}
 	defer in.Close()
-	tmp, err := os.CreateTemp(s.dataDir, ".pubkey-*")
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dest), ".pubkey-*")
 	if err != nil {
 		return err
 	}
@@ -112,7 +129,8 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.handleStatus)
 	mux.HandleFunc("GET /healthz", s.handleHealth)
-	mux.HandleFunc("GET /melange.rsa.pub", s.handlePublicKey)
+	mux.HandleFunc("GET /melange.rsa.pub", s.redirectPublicKey)
+	mux.HandleFunc("GET /os/melange.rsa.pub", s.handlePublicKey)
 	mux.HandleFunc("GET /os/{$}", s.handleOSIndex)
 	mux.HandleFunc("GET /os/{arch}/{$}", s.handleArchIndex)
 	mux.HandleFunc("GET /os/{arch}/{name}", s.handleGetObject)
@@ -151,13 +169,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	arches, _ := s.listArches()
-	hasKey := fileExists(filepath.Join(s.dataDir, pubKeyName))
+	hasKey := fileExists(s.publicKeyPath())
 	var b strings.Builder
 	b.WriteString("<!doctype html><meta charset=utf-8><title>North-Lab APK repo</title>")
 	b.WriteString("<h1>North-Lab APK repository</h1>")
 	b.WriteString("<p>Dumb HTTP store for Wolfi-style packages signed by North-Lab/builds. This server does not sign or rebuild indexes.</p>")
 	b.WriteString("<ul>")
-	b.WriteString("<li>Public GET <code>/os/&lt;arch&gt;/…</code> and <code>/melange.rsa.pub</code></li>")
+	b.WriteString("<li>Public GET <code>/os/&lt;arch&gt;/…</code> and <code>/os/melange.rsa.pub</code></li>")
 	b.WriteString("<li>Authenticated PUT/DELETE (Bearer <code>PUBLISH_TOKEN</code>)</li>")
 	b.WriteString("<li>Optional <code>POST /publish</code> of a packages/ archive</li>")
 	b.WriteString("</ul>")
@@ -174,9 +192,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	_, _ = io.WriteString(w, b.String())
 }
 
+func (s *Server) redirectPublicKey(w http.ResponseWriter, r *http.Request) {
+	http.Redirect(w, r, "/os/"+pubKeyName, http.StatusMovedPermanently)
+}
+
 func (s *Server) handlePublicKey(w http.ResponseWriter, r *http.Request) {
-	path := filepath.Join(s.dataDir, pubKeyName)
-	s.serveFile(w, r, path, "application/x-pem-file")
+	s.serveFile(w, r, s.publicKeyPath(), "application/x-pem-file", cacheControl(pubKeyName))
 }
 
 func (s *Server) handleOSIndex(w http.ResponseWriter, _ *http.Request) {
@@ -186,8 +207,11 @@ func (s *Server) handleOSIndex(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if fileExists(s.publicKeyPath()) {
+		_, _ = fmt.Fprintf(w, "%s\n", pubKeyName)
+	}
 	if len(arches) == 0 {
-		_, _ = io.WriteString(w, "# empty repository\n")
+		_, _ = io.WriteString(w, "# no architecture directories yet\n")
 		return
 	}
 	for _, a := range arches {
@@ -231,11 +255,8 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error()+"\n", http.StatusBadRequest)
 		return
 	}
-	ctype := contentType(r.PathValue("name"))
-	if r.PathValue("name") == "APKINDEX.tar.gz" {
-		w.Header().Set("Cache-Control", "no-cache")
-	}
-	s.serveFile(w, r, dest, ctype)
+	name := r.PathValue("name")
+	s.serveFile(w, r, dest, contentType(name), cacheControl(name))
 }
 
 func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request) {
@@ -247,11 +268,16 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error()+"\n", http.StatusBadRequest)
 		return
 	}
-	if err := s.writeFile(dest, r.Body); err != nil {
+	outcome, err := s.writeFile(dest, r.Body, isAPK(r.PathValue("name")))
+	if err != nil {
 		s.writeError(w, err)
 		return
 	}
-	s.log.Info("stored", "path", dest)
+	s.log.Info("stored", "path", dest, "unchanged", outcome == storedUnchanged)
+	if outcome == storedUnchanged {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	w.WriteHeader(http.StatusCreated)
 }
 
@@ -296,14 +322,14 @@ func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"uploaded": uploaded})
 }
 
-func (s *Server) writeFile(dest string, body io.Reader) error {
+func (s *Server) writeFile(dest string, body io.Reader, immutable bool) (storeOutcome, error) {
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return err
+		return 0, err
 	}
 	limited := http.MaxBytesReader(nil, io.NopCloser(body), s.maxUpload)
 	tmp, err := os.CreateTemp(filepath.Dir(dest), ".tmp-*")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	tmpName := tmp.Name()
 	cleanup := true
@@ -312,21 +338,34 @@ func (s *Server) writeFile(dest string, body io.Reader) error {
 			os.Remove(tmpName)
 		}
 	}()
-	if _, err := io.Copy(tmp, limited); err != nil {
+	sum := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmp, sum), limited); err != nil {
 		tmp.Close()
-		return err
+		return 0, err
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return 0, err
+	}
+	newSum := sum.Sum(nil)
+	if immutable && fileExists(dest) {
+		oldSum, err := hashFile(dest)
+		if err != nil {
+			return 0, err
+		}
+		if bytes.Equal(oldSum, newSum) {
+			cleanup = true
+			return storedUnchanged, nil
+		}
+		return 0, errConflict
 	}
 	if err := os.Rename(tmpName, dest); err != nil {
-		return err
+		return 0, err
 	}
 	cleanup = false
-	return nil
+	return storedCreated, nil
 }
 
-func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, path, ctype string) {
+func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, path, ctype, cache string) {
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -344,6 +383,9 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, path, ctype s
 	}
 	if ctype != "" {
 		w.Header().Set("Content-Type", ctype)
+	}
+	if cache != "" {
+		w.Header().Set("Cache-Control", cache)
 	}
 	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }
@@ -373,6 +415,8 @@ func (s *Server) writeError(w http.ResponseWriter, err error) {
 		http.Error(w, "payload too large\n", http.StatusRequestEntityTooLarge)
 	case os.IsNotExist(err):
 		http.NotFound(w, nil)
+	case errors.Is(err, errConflict):
+		http.Error(w, "apk already exists with different contents; bump epoch to replace\n", http.StatusConflict)
 	default:
 		msg := err.Error()
 		if strings.Contains(msg, "invalid") || strings.Contains(msg, "traversal") || strings.Contains(msg, "cannot place") {
@@ -393,13 +437,39 @@ func contentType(name string) string {
 	switch {
 	case name == "APKINDEX.tar.gz":
 		return "application/gzip"
+	case name == pubKeyName:
+		return "application/x-pem-file"
 	case strings.HasSuffix(name, ".apk"):
 		return "application/vnd.alpine.apk"
-	case strings.HasPrefix(name, ".SIGN."):
-		return "application/octet-stream"
 	default:
 		return "application/octet-stream"
 	}
+}
+
+func cacheControl(name string) string {
+	switch {
+	case name == "APKINDEX.tar.gz":
+		return "no-store"
+	case strings.HasSuffix(name, ".apk"):
+		return "public, max-age=31536000, immutable"
+	case name == pubKeyName:
+		return "public, max-age=86400"
+	default:
+		return ""
+	}
+}
+
+func hashFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return nil, err
+	}
+	return h.Sum(nil), nil
 }
 
 func fileExists(path string) bool {

@@ -98,7 +98,7 @@ func (s *Server) extractTar(payload []byte, gz bool, defaultArch string) ([]stri
 		if hdr.Size > s.maxUpload {
 			return nil, &http.MaxBytesError{Limit: s.maxUpload}
 		}
-		if err := s.writeFile(dest, io.LimitReader(tr, hdr.Size)); err != nil {
+		if _, err := s.writeFile(dest, io.LimitReader(tr, hdr.Size), isAPK(filepath.Base(dest))); err != nil {
 			return nil, err
 		}
 		uploaded = append(uploaded, publicOSPath(s.dataDir, dest))
@@ -133,7 +133,7 @@ func (s *Server) extractZip(payload []byte, defaultArch string) ([]string, error
 		if err != nil {
 			return nil, err
 		}
-		err = s.writeFile(dest, rc)
+		_, err = s.writeFile(dest, rc, isAPK(filepath.Base(dest)))
 		rc.Close()
 		if err != nil {
 			return nil, err

@@ -10,7 +10,6 @@ func TestAllowedFilename(t *testing.T) {
 		"unrar-7.1.6-r0.apk",
 		"foo.apk",
 		"APKINDEX.tar.gz",
-		".SIGN.RSA.melange.rsa.pub",
 		"pkg+compat-1.0-r0.apk",
 	}
 	for _, name := range ok {
@@ -28,6 +27,7 @@ func TestAllowedFilename(t *testing.T) {
 		"foo.apk.exe",
 		"foo.apk/../bar.apk",
 		"..apk",
+		".SIGN.RSA.melange.rsa.pub",
 	}
 	for _, name := range bad {
 		if allowedFilename(name) {

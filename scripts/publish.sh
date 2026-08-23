@@ -42,7 +42,6 @@ is_allowed() {
   local name="$1"
   [[ "$name" == "APKINDEX.tar.gz" ]] && return 0
   [[ "$name" == *.apk ]] && return 0
-  [[ "$name" == .SIGN.* ]] && return 0
   return 1
 }
 
@@ -68,13 +67,12 @@ upload_arch_dir() {
   local arch="$1"
   local dir="$2"
   local file name
-  local -a apks signs indexes
+  local -a apks indexes
   apks=()
-  signs=()
   indexes=()
 
   shopt -s nullglob
-  for file in "$dir"/* "$dir"/.[!.]*; do
+  for file in "$dir"/*; do
     [[ -f "$file" ]] || continue
     name="$(basename "$file")"
     if ! is_allowed "$name"; then
@@ -83,13 +81,12 @@ upload_arch_dir() {
     fi
     case "$name" in
       APKINDEX.tar.gz) indexes+=("$file") ;;
-      .SIGN.*) signs+=("$file") ;;
       *) apks+=("$file") ;;
     esac
   done
   shopt -u nullglob
 
-  if [[ ${#apks[@]} -eq 0 && ${#indexes[@]} -eq 0 && ${#signs[@]} -eq 0 ]]; then
+  if [[ ${#apks[@]} -eq 0 && ${#indexes[@]} -eq 0 ]]; then
     echo "publish.sh: no package files in $dir" >&2
     return 1
   fi
@@ -97,10 +94,8 @@ upload_arch_dir() {
   for file in "${apks[@]}"; do
     upload_file "$arch" "$file"
   done
-  for file in "${signs[@]}"; do
-    upload_file "$arch" "$file"
-  done
   # Index last so clients do not see a new APKINDEX without its apks.
+  # Signature is inside APKINDEX.tar.gz (gzip prefix); no sidecar .SIGN files.
   for file in "${indexes[@]}"; do
     upload_file "$arch" "$file"
   done
@@ -109,7 +104,7 @@ upload_arch_dir() {
 # Single arch dir (contains .apk / APKINDEX) vs a packages/ tree of arch dirs.
 has_package_file=0
 shopt -s nullglob
-for file in "$SRC"/*.apk "$SRC"/APKINDEX.tar.gz "$SRC"/.SIGN.*; do
+for file in "$SRC"/*.apk "$SRC"/APKINDEX.tar.gz; do
   [[ -f "$file" ]] && has_package_file=1 && break
 done
 shopt -u nullglob

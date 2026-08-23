@@ -11,7 +11,6 @@ import (
 var (
 	archRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`)
 	apkRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*\.apk$`)
-	signRe = regexp.MustCompile(`^\.SIGN\.[A-Za-z0-9._-]+$`)
 )
 
 func allowedArch(arch string) bool {
@@ -34,7 +33,19 @@ func allowedFilename(name string) bool {
 	if name == "APKINDEX.tar.gz" {
 		return true
 	}
-	return apkRe.MatchString(name) || signRe.MatchString(name)
+	// Signature lives inside APKINDEX.tar.gz; do not store sidecar .SIGN.* files.
+	if strings.HasPrefix(name, ".SIGN.") {
+		return false
+	}
+	return apkRe.MatchString(name)
+}
+
+func isAPK(name string) bool {
+	return apkRe.MatchString(name)
+}
+
+func isSignSidecar(name string) bool {
+	return strings.HasPrefix(path.Base(name), ".SIGN.")
 }
 
 // resolveOSPath maps arch + filename onto dataDir/os/<arch>/<name>.
@@ -73,7 +84,7 @@ func archiveDest(dataDir, name, defaultArch string) (dest string, ok bool, err e
 		return "", false, nil
 	}
 	base := path.Base(name)
-	if base == ".DS_Store" || strings.HasPrefix(name, "__MACOSX/") {
+	if base == ".DS_Store" || strings.HasPrefix(name, "__MACOSX/") || isSignSidecar(base) {
 		return "", false, nil
 	}
 	if strings.Contains(name, "..") {

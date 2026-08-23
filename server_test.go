@@ -38,12 +38,18 @@ func testServer(t *testing.T) (*Server, http.Handler) {
 func TestPublicKeyAndEmptyRepo(t *testing.T) {
 	_, h := testServer(t)
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/melange.rsa.pub", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/melange.rsa.pub", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("pubkey status %d", rec.Code)
 	}
 	if !strings.Contains(rec.Body.String(), "BEGIN PUBLIC KEY") {
 		t.Fatalf("pubkey body: %s", rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/melange.rsa.pub", nil))
+	if rec.Code != http.StatusMovedPermanently || rec.Header().Get("Location") != "/os/melange.rsa.pub" {
+		t.Fatalf("root pubkey redirect: %d %s", rec.Code, rec.Header().Get("Location"))
 	}
 
 	rec = httptest.NewRecorder()
@@ -94,6 +100,9 @@ func TestPutRequiresToken(t *testing.T) {
 	if rec.Body.String() != "INDEX" {
 		t.Fatalf("index body %q", rec.Body.String())
 	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("index cache-control %q", rec.Header().Get("Cache-Control"))
+	}
 }
 
 func TestPathSafetyRejected(t *testing.T) {
@@ -120,6 +129,14 @@ func TestPathSafetyRejected(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("valid apk put: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/os/x86_64/.SIGN.RSA.melange.rsa.pub", bytes.NewBufferString("sig"))
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	h.ServeHTTP(rec, req)
+	if rec.Code == http.StatusCreated {
+		t.Fatal("sidecar .SIGN file was stored")
 	}
 }
 
@@ -204,6 +221,47 @@ func TestPublishTarAndZipSlip(t *testing.T) {
 	escaped := filepath.Join(filepath.Dir(s.dataDir), "evil.apk")
 	if fileExists(escaped) {
 		t.Fatal("zip slip wrote outside data dir")
+	}
+}
+
+func TestAPKOverwriteConflict(t *testing.T) {
+	_, h := testServer(t)
+	put := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, "/os/x86_64/unrar-7.1.6-r0.apk", bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := put("apk-v1"); rec.Code != http.StatusCreated {
+		t.Fatalf("first put: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := put("apk-v1"); rec.Code != http.StatusOK {
+		t.Fatalf("identical put: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := put("apk-v2"); rec.Code != http.StatusConflict {
+		t.Fatalf("changed put: %d %s", rec.Code, rec.Body.String())
+	}
+
+	idx := httptest.NewRequest(http.MethodPut, "/os/x86_64/APKINDEX.tar.gz", bytes.NewBufferString("index-1"))
+	idx.Header.Set("Authorization", "Bearer "+testToken)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, idx)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("index put: %d", rec.Code)
+	}
+	idx = httptest.NewRequest(http.MethodPut, "/os/x86_64/APKINDEX.tar.gz", bytes.NewBufferString("index-2"))
+	idx.Header.Set("Authorization", "Bearer "+testToken)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, idx)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("index replace should be allowed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/unrar-7.1.6-r0.apk", nil))
+	if rec.Header().Get("Cache-Control") != "public, max-age=31536000, immutable" {
+		t.Fatalf("apk cache-control %q", rec.Header().Get("Cache-Control"))
 	}
 }
 
