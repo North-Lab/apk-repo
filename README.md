@@ -53,7 +53,7 @@ Local/dev is HTTP-only (`AUTO_HTTPS=off`). For TLS, set `DOMAIN`, `AUTO_HTTPS=on
 
 | Variable | Purpose |
 | --- | --- |
-| `PORT` | Host port (default `8080`) |
+| `PORT` | When `AUTO_HTTPS` is off, the HTTP listen port (default `8080`). When `AUTO_HTTPS` is on, plaintext `/healthz` only (default `8080`, in-container; do not publish). Public clients use `:443`. |
 | `PUBLISH_TOKEN` | Bearer token for writes. Empty token → all writes 401 |
 | `DATA_DIR` | Local scratch / Caddy state (default `/data`). Package objects live in Store |
 | `STORE` | `s3` (default when `S3_BUCKET` is set) or `fs`. Tests and compose-without-MinIO use `fs` |
@@ -114,9 +114,9 @@ gh api repos/North-Lab/builds/contents/keys/melange.rsa.pub \
 
 | Mode | Env | Listen / challenge |
 | --- | --- | --- |
-| Local / compose | `AUTO_HTTPS=off` (default when `DOMAIN` is empty) | `:${PORT}` (8080) HTTP |
-| Production TLS + token | `DOMAIN=apk.example.com` `AUTO_HTTPS=on` `CLOUDFLARE_API_TOKEN=…` | `:443` HTTPS, **DNS-01** via Cloudflare |
-| Production TLS, no token | `DOMAIN` + `AUTO_HTTPS=on` only | `:443` HTTPS, HTTP-01 on `:80` |
+| Local / compose | `AUTO_HTTPS=off` (default when `DOMAIN` is empty) | `:${PORT}` (8080) HTTP (full repo) |
+| Production TLS + token | `DOMAIN=apk.example.com` `AUTO_HTTPS=on` `CLOUDFLARE_API_TOKEN=…` | `:443` HTTPS (repo, **DNS-01** via Cloudflare) plus `:${PORT}` HTTP (`/healthz` only) |
+| Production TLS, no token | `DOMAIN` + `AUTO_HTTPS=on` only | `:443` HTTPS (repo, HTTP-01 on `:80`) plus `:${PORT}` HTTP (`/healthz` only) |
 
 When the token is set, the generated config is the JSON form of:
 
@@ -126,14 +126,23 @@ tls {
 }
 ```
 
-HTTP-01 and TLS-ALPN are disabled in that path so issuance works behind a Cloudflare proxy. Certificates persist under `$DATA_DIR/caddy`. Publish `443` (and `80` if you are not using DNS-01) on the host when using TLS. The token is an env/secret — never commit it.
+HTTP-01 and TLS-ALPN are disabled in that path so issuance works behind a Cloudflare proxy. Certificates persist under `$DATA_DIR/caddy`. The token is an env/secret — never commit it.
+
+When `AUTO_HTTPS` is on, Caddy runs **two HTTP servers in the same process**:
+
+- **Repo** on `:443` with a host matcher of `DOMAIN` (GET/PUT `/os`, publish, etc.).
+- **Health** on `:${PORT}` (default `8080`) with `automatic_https` disabled, **no host matcher** (so `127.0.0.1` works), and a route for `/healthz` only. PUT/publish are not served on this port.
+
+Compose / TrueNAS healthchecks can stay `wget http://127.0.0.1:8080/healthz`. That is an in-container probe; **do not publish 8080**.
+
+For client traffic, publish **host 20443 → container 443** (or host 443 → 443). Mapping `20443:8080` is wrong once TLS is on — the repo is not on 8080. Publish `80` only if you are not using DNS-01.
 
 ## HTTP API
 
 Public (no auth):
 
 - `GET /` — tiny status page
-- `GET /healthz`
+- `GET /healthz` — also on plaintext `PORT` when `AUTO_HTTPS` is on (health listener only; no `/os` or writes)
 - `GET /os/melange.rsa.pub` (`GET /melange.rsa.pub` redirects here)
 - `GET /os/` and `GET /os/<arch>/` — listings
 - `GET /os/<arch>/<filename>` — `.apk` and `APKINDEX.tar.gz`

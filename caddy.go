@@ -17,6 +17,7 @@ import (
 
 func init() {
 	caddy.RegisterModule(apkRepoHandler{})
+	caddy.RegisterModule(apkRepoHealthHandler{})
 }
 
 // repoHandlerServer is the in-process apk-repo used by the Caddy module.
@@ -46,8 +47,32 @@ func (h *apkRepoHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, _ cad
 
 var _ caddyhttp.MiddlewareHandler = (*apkRepoHandler)(nil)
 
+// apkRepoHealthHandler serves only GET /healthz. It is used on the plaintext
+// PORT listener when AUTO_HTTPS binds the public repo to :443, so compose
+// healthchecks (wget http://127.0.0.1:8080/healthz) work without exposing
+// PUT /os or POST /publish on that port.
+type apkRepoHealthHandler struct{}
+
+func (apkRepoHealthHandler) CaddyModule() caddy.ModuleInfo {
+	return caddy.ModuleInfo{
+		ID:  "http.handlers.apk_repo_health",
+		New: func() caddy.Module { return new(apkRepoHealthHandler) },
+	}
+}
+
+func (h *apkRepoHealthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, _ caddyhttp.Handler) error {
+	if repoHandlerServer == nil {
+		return caddyhttp.Error(http.StatusServiceUnavailable, fmt.Errorf("apk-repo handler not ready"))
+	}
+	repoHandlerServer.handleHealth(w, r)
+	return nil
+}
+
+var _ caddyhttp.MiddlewareHandler = (*apkRepoHealthHandler)(nil)
+
 type caddyListenOpts struct {
-	Listen          string // e.g. :8080 or 127.0.0.1:0
+	Listen          string // e.g. :8080, :443, or 127.0.0.1:0
+	HealthListen    string // plaintext /healthz only; default :8080 when AutoHTTPS
 	Domain          string
 	AutoHTTPS       bool
 	DataDir         string
@@ -69,6 +94,12 @@ func caddyListenAddr(port, domain string, autoHTTPS bool) string {
 	if autoHTTPS && strings.TrimSpace(domain) != "" {
 		return ":443"
 	}
+	return healthListenAddr(port)
+}
+
+// healthListenAddr is the plaintext PORT (default 8080). Used as the only
+// listen when AUTO_HTTPS is off, and as the /healthz-only listen when on.
+func healthListenAddr(port string) string {
 	if port == "" {
 		port = "8080"
 	}
@@ -103,10 +134,15 @@ func buildCaddyConfig(opts caddyListenOpts) (*caddy.Config, error) {
 		},
 	}
 
+	servers := map[string]any{
+		"repo": server,
+	}
+	if healthListen := resolveHealthListen(opts, listen); healthListen != "" {
+		servers["health"] = healthOnlyServer(healthListen)
+	}
+
 	httpApp := map[string]any{
-		"servers": map[string]any{
-			"repo": server,
-		},
+		"servers": servers,
 	}
 	httpJSON, err := json.Marshal(httpApp)
 	if err != nil {
@@ -141,6 +177,47 @@ func buildCaddyConfig(opts caddyListenOpts) (*caddy.Config, error) {
 		StorageRaw: storageJSON,
 		AppsRaw:    apps,
 	}, nil
+}
+
+func resolveHealthListen(opts caddyListenOpts, repoListen string) string {
+	health := opts.HealthListen
+	if health == "" && opts.AutoHTTPS {
+		health = ":8080"
+	}
+	if health == "" || health == repoListen {
+		return ""
+	}
+	return health
+}
+
+// healthOnlyServer is a second HTTP server: plaintext :PORT, no host matcher
+// (so wget http://127.0.0.1:8080/healthz works), automatic_https off, and
+// a single /healthz route. Other paths 404; PUT/publish are not registered.
+func healthOnlyServer(listen string) map[string]any {
+	return map[string]any{
+		"listen": []string{listen},
+		"routes": []map[string]any{
+			{
+				"match": []map[string]any{
+					{"path": []string{"/healthz"}},
+				},
+				"handle": []map[string]any{
+					{"handler": "apk_repo_health"},
+				},
+			},
+			{
+				"handle": []map[string]any{
+					{
+						"handler":     "static_response",
+						"status_code": 404,
+					},
+				},
+			},
+		},
+		"automatic_https": map[string]any{
+			"disable": true,
+		},
+	}
 }
 
 // cloudflareDNSTLSApp is the JSON equivalent of:
