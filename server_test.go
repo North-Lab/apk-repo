@@ -336,9 +336,16 @@ func TestIndexDropGuardAndSuperset(t *testing.T) {
 
 func TestPutIndexRejectsWrongSigner(t *testing.T) {
 	_, h := testServer(t)
-	body := indexArchiveWithSigner([]string{"foo-1.0-r0.apk"}, ".SIGN.RSA.other.pub")
-	if rec := putIndex(h, body, testToken); rec.Code != http.StatusBadRequest {
-		t.Fatalf("wrong signer: got %d want 400; %s", rec.Code, rec.Body.String())
+	for _, name := range []string{".SIGN.RSA.other.pub", ".SIGN.RSA256.other.rsa"} {
+		body := indexArchiveWithSigner([]string{"foo-1.0-r0.apk"}, name)
+		if rec := putIndex(h, body, testToken); rec.Code != http.StatusBadRequest {
+			t.Fatalf("wrong signer %s: got %d want 400; %s", name, rec.Code, rec.Body.String())
+		}
+	}
+
+	ok := indexArchiveWithSigner([]string{"foo-1.0-r0.apk"}, ".SIGN.RSA256.melange.rsa")
+	if rec := putIndex(h, ok, testToken); rec.Code != http.StatusCreated {
+		t.Fatalf("lab RSA256 signer: got %d want 201; %s", rec.Code, rec.Body.String())
 	}
 }
 

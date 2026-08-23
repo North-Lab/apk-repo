@@ -50,6 +50,16 @@ func TestValidateUploadedIndex(t *testing.T) {
 		t.Fatalf("signed packages: %v", pkgs)
 	}
 
+	for _, name := range allowedIndexSigners {
+		got, err := validateUploadedIndex(indexArchiveWithSigner([]string{"foo-1.0-r0.apk"}, name))
+		if err != nil {
+			t.Fatalf("lab signer %s: %v", name, err)
+		}
+		if len(got) != 1 || got[0] != "foo-1.0-r0.apk" {
+			t.Fatalf("lab signer %s packages: %v", name, got)
+		}
+	}
+
 	unsigned := makeIndexArchive([]string{"foo-1.0-r0.apk"}, false)
 	if _, err := validateUploadedIndex(unsigned); err != nil {
 		t.Fatalf("unsigned index (no SIGN member) should be accepted: %v", err)
@@ -59,9 +69,15 @@ func TestValidateUploadedIndex(t *testing.T) {
 		t.Fatalf("junk: %v", err)
 	}
 
-	wrong := indexArchiveWithSigner([]string{"foo-1.0-r0.apk"}, ".SIGN.RSA.other.pub")
-	if _, err := validateUploadedIndex(wrong); !errors.Is(err, errNotIndex) {
-		t.Fatalf("wrong signer: %v", err)
+	for _, name := range []string{
+		".SIGN.RSA.other.pub",
+		".SIGN.RSA256.other.rsa",
+		".SIGN.RSA256.other.rsa.pub",
+	} {
+		wrong := indexArchiveWithSigner([]string{"foo-1.0-r0.apk"}, name)
+		if _, err := validateUploadedIndex(wrong); !errors.Is(err, errNotIndex) {
+			t.Fatalf("foreign signer %s: %v", name, err)
+		}
 	}
 }
 
