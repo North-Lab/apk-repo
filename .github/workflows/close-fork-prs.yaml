@@ -1,6 +1,7 @@
 # Backup only: close PRs that come from forks. The security control is that
 # test.yaml has no pull_request trigger, so fork PRs never reach the
-# self-hosted runners. GitHub cannot disable forks on a public repo.
+# self-hosted runners. This job runs on GitHub-hosted ubuntu-latest so a
+# fork PR event never schedules work on the self-hosted runner group.
 #
 # pull_request_target runs in the base repo so GITHUB_TOKEN can close a fork
 # PR (pull_request cannot). Do not checkout the PR head or run tests here.
@@ -13,8 +14,7 @@ on:
 jobs:
   close-fork-pr:
     if: github.event.pull_request.head.repo.full_name != github.repository
-    runs-on:
-      group: self-hosted
+    runs-on: ubuntu-latest
     permissions:
       pull-requests: write
     steps:
