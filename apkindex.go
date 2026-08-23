@@ -4,11 +4,25 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"path"
+	"sort"
 	"strings"
 )
+
+const indexSignName = ".SIGN.RSA.melange.rsa.pub"
+
+var errNotIndex = errors.New("not a signed APKINDEX.tar.gz")
+
+type indexDropError struct {
+	Dropped []string
+}
+
+func (e *indexDropError) Error() string {
+	return "index would drop packages: " + strings.Join(e.Dropped, ", ")
+}
 
 // extractAPKINDEX returns the APKINDEX text member from an APKINDEX.tar.gz.
 func extractAPKINDEX(tarGz []byte) ([]byte, error) {
@@ -103,6 +117,123 @@ func filterAPKINDEXText(text []byte, drop map[string]struct{}) ([]byte, int) {
 		return nil, 0
 	}
 	return []byte(strings.Join(keep, "\n\n") + "\n"), len(keep)
+}
+
+func inspectIndexArchive(tarGz []byte) (packages []string, signers []string, err error) {
+	gz, err := gzip.NewReader(bytes.NewReader(tarGz))
+	if err != nil {
+		return nil, nil, errNotIndex
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	var indexText []byte
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, nil, errNotIndex
+		}
+		base := path.Base(hdr.Name)
+		switch {
+		case base == "APKINDEX":
+			indexText, err = io.ReadAll(tr)
+			if err != nil {
+				return nil, nil, err
+			}
+		case strings.HasPrefix(base, ".SIGN."):
+			signers = append(signers, base)
+			_, _ = io.Copy(io.Discard, tr)
+		default:
+			_, _ = io.Copy(io.Discard, tr)
+		}
+	}
+	if indexText == nil {
+		return nil, nil, errNotIndex
+	}
+	for _, rec := range splitAPKINDEXRecords(string(indexText)) {
+		if name := apkFilenameFromRecord(rec); name != "" {
+			packages = append(packages, name)
+		}
+	}
+	sort.Strings(packages)
+	return packages, signers, nil
+}
+
+func validateUploadedIndex(data []byte) ([]string, error) {
+	pkgs, signers, err := inspectIndexArchive(data)
+	if err != nil {
+		return nil, err
+	}
+	if len(signers) == 0 {
+		return pkgs, nil
+	}
+	for _, s := range signers {
+		if s == indexSignName {
+			return pkgs, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: missing %s", errNotIndex, indexSignName)
+}
+
+func droppedPackageIDs(existing, uploaded []string) []string {
+	have := make(map[string]struct{}, len(uploaded))
+	for _, n := range uploaded {
+		have[n] = struct{}{}
+	}
+	var drop []string
+	for _, n := range existing {
+		if _, ok := have[n]; !ok {
+			drop = append(drop, n)
+		}
+	}
+	sort.Strings(drop)
+	return drop
+}
+
+func makeIndexArchive(packages []string, withSign bool) []byte {
+	var text strings.Builder
+	for _, name := range packages {
+		pkg, ver, ok := splitAPKIdentity(name)
+		if !ok {
+			continue
+		}
+		text.WriteString("P:" + pkg + "\nV:" + ver + "\n\n")
+	}
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	body := []byte(text.String())
+	_ = tw.WriteHeader(&tar.Header{Name: "APKINDEX", Mode: 0o644, Size: int64(len(body))})
+	_, _ = tw.Write(body)
+	if withSign {
+		sig := []byte("test-signature")
+		_ = tw.WriteHeader(&tar.Header{Name: indexSignName, Mode: 0o644, Size: int64(len(sig))})
+		_, _ = tw.Write(sig)
+	}
+	_ = tw.Close()
+	_ = gz.Close()
+	return buf.Bytes()
+}
+
+func splitAPKIdentity(filename string) (pkg, ver string, ok bool) {
+	filename = path.Base(filename)
+	if !strings.HasSuffix(filename, ".apk") {
+		return "", "", false
+	}
+	base := strings.TrimSuffix(filename, ".apk")
+	i := strings.LastIndex(base, "-r")
+	if i <= 0 {
+		return "", "", false
+	}
+	epoch := base[i+1:]
+	rest := base[:i]
+	j := strings.LastIndex(rest, "-")
+	if j <= 0 {
+		return "", "", false
+	}
+	return rest[:j], rest[j+1:] + "-" + epoch, true
 }
 
 func removeNamesFromIndexArchive(tarGz []byte, names []string) (filteredText []byte, kept int, err error) {

@@ -58,6 +58,7 @@ func TestCaddyServesGET(t *testing.T) {
 	}
 	put("one-1.0-r0.apk", dummyAPK("one", "1.0-r0"))
 	put("two-1.0-r0.apk", dummyAPK("two", "1.0-r0"))
+	put("APKINDEX.tar.gz", makeIndexArchive([]string{"one-1.0-r0.apk", "two-1.0-r0.apk"}, true))
 
 	resp, err := http.Get(base + "/os/x86_64/APKINDEX.tar.gz")
 	if err != nil {
@@ -68,8 +69,12 @@ func TestCaddyServesGET(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET APKINDEX: %d %s", resp.StatusCode, idx)
 	}
-	if !strings.Contains(string(idx), "one-1.0-r0.apk") || !strings.Contains(string(idx), "two-1.0-r0.apk") {
-		t.Fatalf("index through Caddy missing both apks: %q", idx)
+	pkgs, _, err := inspectIndexArchive(idx)
+	if err != nil {
+		t.Fatalf("inspect Caddy index: %v", err)
+	}
+	if dropped := droppedPackageIDs(pkgs, []string{"one-1.0-r0.apk", "two-1.0-r0.apk"}); len(dropped) != 0 {
+		t.Fatalf("index through Caddy missing packages: %v", pkgs)
 	}
 	if resp.Header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("index cache-control %q", resp.Header.Get("Cache-Control"))

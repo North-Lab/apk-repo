@@ -5,7 +5,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -81,6 +80,16 @@ func putAPK(h http.Handler, name string, body []byte, token string) *httptest.Re
 	return rec
 }
 
+func putIndex(h http.Handler, body []byte, token string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPut, "/os/x86_64/APKINDEX.tar.gz", bytes.NewReader(body))
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
 func TestPutRequiresToken(t *testing.T) {
 	_, h := testServer(t)
 	body := dummyAPK("foo", "1.0-r0")
@@ -106,11 +115,17 @@ func TestPutRequiresToken(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("get rebuilt index %d", rec.Code)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("PUT apk must not create an index, got %d", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), "foo.apk") {
-		t.Fatalf("index body %q", rec.Body.String())
+
+	if rec = putIndex(h, makeIndexArchive([]string{"foo-1.0-r0.apk"}, true), testToken); rec.Code != http.StatusCreated {
+		t.Fatalf("PUT index: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get CI index %d", rec.Code)
 	}
 	if rec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("index cache-control %q", rec.Header().Get("Cache-Control"))
@@ -195,16 +210,14 @@ func TestPublishTarAndZipSlip(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/demo-1.0-r0.apk", nil))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("served rebuilt index %d %q", rec.Code, rec.Body.String())
+		t.Fatalf("published apk %d", rec.Code)
 	}
-	body := rec.Body.String()
-	if !strings.Contains(body, "demo-1.0-r0.apk") {
-		t.Fatalf("rebuilt index missing apk: %q", body)
-	}
-	if strings.Contains(body, "index-bytes") {
-		t.Fatalf("uploaded APKINDEX was stored instead of rebuilt: %q", body)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("archive APKINDEX members are ignored; got %d", rec.Code)
 	}
 
 	// zip-slip must not write outside os/
@@ -272,7 +285,7 @@ func TestAPKOverwriteConflict(t *testing.T) {
 	}
 }
 
-func TestFullIndexAfterSequentialPutsAndDelete(t *testing.T) {
+func TestIndexDropGuardAndSuperset(t *testing.T) {
 	_, h := testServer(t)
 	if rec := putAPK(h, "alpha-1.0-r0.apk", dummyAPK("alpha", "1.0-r0"), testToken); rec.Code != http.StatusCreated {
 		t.Fatalf("put alpha: %d %s", rec.Code, rec.Body.String())
@@ -280,56 +293,36 @@ func TestFullIndexAfterSequentialPutsAndDelete(t *testing.T) {
 	if rec := putAPK(h, "beta-2.0-r0.apk", dummyAPK("beta", "2.0-r0"), testToken); rec.Code != http.StatusCreated {
 		t.Fatalf("put beta: %d %s", rec.Code, rec.Body.String())
 	}
-
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("index after two puts: %d", rec.Code)
-	}
-	idx := rec.Body.String()
-	if !strings.Contains(idx, "alpha-1.0-r0.apk") || !strings.Contains(idx, "beta-2.0-r0.apk") {
-		t.Fatalf("index should list both apks, got %q", idx)
+	two := makeIndexArchive([]string{"alpha-1.0-r0.apk", "beta-2.0-r0.apk"}, true)
+	if rec := putIndex(h, two, testToken); rec.Code != http.StatusCreated {
+		t.Fatalf("two-package index: %d %s", rec.Code, rec.Body.String())
 	}
 
-	del := httptest.NewRequest(http.MethodDelete, "/os/x86_64/alpha-1.0-r0.apk", nil)
-	del.Header.Set("Authorization", "Bearer "+testToken)
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, del)
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("delete alpha: %d %s", rec.Code, rec.Body.String())
+	one := makeIndexArchive([]string{"alpha-1.0-r0.apk"}, true)
+	rec := putIndex(h, one, testToken)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("one-package over two: got %d want 409; %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "beta-2.0-r0.apk") {
+		t.Fatalf("409 should list dropped names: %s", rec.Body.String())
 	}
 
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("index after delete: %d", rec.Code)
+	got := httptest.NewRecorder()
+	h.ServeHTTP(got, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
+	if got.Code != http.StatusOK {
+		t.Fatal(got.Code)
 	}
-	idx = rec.Body.String()
-	if strings.Contains(idx, "alpha-1.0-r0.apk") {
-		t.Fatalf("deleted apk still in index: %q", idx)
+	oldPkgs, _, err := inspectIndexArchive(got.Body.Bytes())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(idx, "beta-2.0-r0.apk") {
-		t.Fatalf("remaining apk missing from index: %q", idx)
-	}
-}
-
-func TestPutIndexRejected(t *testing.T) {
-	_, h := testServer(t)
-	req := httptest.NewRequest(http.MethodPut, "/os/x86_64/APKINDEX.tar.gz", bytes.NewBufferString("rogue-index"))
-	req.Header.Set("Authorization", "Bearer "+testToken)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("PUT index: got %d want 400; body %s", rec.Code, rec.Body.String())
-	}
-	if !strings.Contains(rec.Body.String(), "server owns") {
-		t.Fatalf("error should say the server owns the index: %s", rec.Body.String())
+	if dropped := droppedPackageIDs(oldPkgs, []string{"alpha-1.0-r0.apk", "beta-2.0-r0.apk"}); len(dropped) != 0 {
+		t.Fatalf("catalog changed after rejected drop: %v", oldPkgs)
 	}
 
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("rejected index PUT must not store a file, got %d", rec.Code)
+	three := makeIndexArchive([]string{"alpha-1.0-r0.apk", "beta-2.0-r0.apk", "gamma-3.0-r0.apk"}, true)
+	if rec := putIndex(h, three, testToken); rec.Code != http.StatusCreated {
+		t.Fatalf("superset index: %d %s", rec.Code, rec.Body.String())
 	}
 
 	del := httptest.NewRequest(http.MethodDelete, "/os/x86_64/APKINDEX.tar.gz", nil)
@@ -341,7 +334,42 @@ func TestPutIndexRejected(t *testing.T) {
 	}
 }
 
-func TestPublishWithoutSigningKeyFailsClosed(t *testing.T) {
+func TestPutIndexRejectsWrongSigner(t *testing.T) {
+	_, h := testServer(t)
+	body := indexArchiveWithSigner([]string{"foo-1.0-r0.apk"}, ".SIGN.RSA.other.pub")
+	if rec := putIndex(h, body, testToken); rec.Code != http.StatusBadRequest {
+		t.Fatalf("wrong signer: got %d want 400; %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPutIndexIdenticalBytesOK(t *testing.T) {
+	_, h := testServer(t)
+	idx := makeIndexArchive([]string{"foo-1.0-r0.apk"}, true)
+	if rec := putIndex(h, idx, testToken); rec.Code != http.StatusCreated {
+		t.Fatalf("first index: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := putIndex(h, idx, testToken); rec.Code != http.StatusOK {
+		t.Fatalf("identical index: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPutIndexRejectsJunk(t *testing.T) {
+	_, h := testServer(t)
+	req := httptest.NewRequest(http.MethodPut, "/os/x86_64/APKINDEX.tar.gz", bytes.NewBufferString("rogue-index"))
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT junk index: got %d want 400; body %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("junk index must not be stored, got %d", rec.Code)
+	}
+}
+
+func TestServerStartsWithoutSigningKey(t *testing.T) {
 	dir := t.TempDir()
 	key := filepath.Join(dir, "bundled.pub")
 	if err := os.WriteFile(key, []byte("-----BEGIN PUBLIC KEY-----\ntest\n-----END PUBLIC KEY-----\n"), 0o644); err != nil {
@@ -351,7 +379,6 @@ func TestPublishWithoutSigningKeyFailsClosed(t *testing.T) {
 		DataDir:    dir,
 		Token:      testToken,
 		BundledKey: key,
-		Indexer:    FakeIndexer{},
 		MaxUpload:  1 << 20,
 	})
 	if err != nil {
@@ -365,29 +392,25 @@ func TestPublishWithoutSigningKeyFailsClosed(t *testing.T) {
 		t.Fatalf("GET pubkey without signing key: %d", rec.Code)
 	}
 
-	put := httptest.NewRequest(http.MethodPut, "/os/x86_64/foo.apk", bytes.NewBufferString("apk"))
-	put.Header.Set("Authorization", "Bearer "+testToken)
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, put)
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("PUT without SIGNING_KEY: got %d want 503; body %s", rec.Code, rec.Body.String())
+	body := dummyAPK("foo", "1.0-r0")
+	if rec := putAPK(h, "foo-1.0-r0.apk", body, testToken); rec.Code != http.StatusCreated {
+		t.Fatalf("PUT apk without SIGNING_KEY: got %d %s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "SIGNING_KEY") {
-		t.Fatalf("503 body should mention SIGNING_KEY: %s", rec.Body.String())
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/foo-1.0-r0.apk", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET apk: %d", rec.Code)
+	}
+	if rec := putIndex(h, makeIndexArchive([]string{"foo-1.0-r0.apk"}, true), testToken); rec.Code != http.StatusCreated {
+		t.Fatalf("PUT index without SIGNING_KEY: %d %s", rec.Code, rec.Body.String())
 	}
 
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/foo.apk", nil))
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("failed-closed PUT must not store the apk, got %d", rec.Code)
-	}
-
-	del := httptest.NewRequest(http.MethodDelete, "/os/x86_64/foo.apk", nil)
+	del := httptest.NewRequest(http.MethodDelete, "/os/x86_64/foo-1.0-r0.apk", nil)
 	del.Header.Set("Authorization", "Bearer "+testToken)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, del)
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("DELETE without SIGNING_KEY: got %d want 503", rec.Code)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE without SIGNING_KEY: got %d", rec.Code)
 	}
 }
 
@@ -397,12 +420,10 @@ func TestPoisonAPKRejected(t *testing.T) {
 	if rec := putAPK(h, "keep-1.0-r0.apk", first, testToken); rec.Code != http.StatusCreated {
 		t.Fatalf("seed: %d %s", rec.Code, rec.Body.String())
 	}
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatal(rec.Code)
+	idx := makeIndexArchive([]string{"keep-1.0-r0.apk"}, true)
+	if rec := putIndex(h, idx, testToken); rec.Code != http.StatusCreated {
+		t.Fatalf("seed index: %d %s", rec.Code, rec.Body.String())
 	}
-	oldIndex := rec.Body.String()
 
 	if rec := putAPK(h, "junk-1.0-r0.apk", []byte("this-is-not-an-apk"), testToken); rec.Code != http.StatusBadRequest {
 		t.Fatalf("garbage PUT: got %d want 400; %s", rec.Code, rec.Body.String())
@@ -410,86 +431,17 @@ func TestPoisonAPKRejected(t *testing.T) {
 	if fileExists(filepath.Join(s.dataDir, "os", "x86_64", "junk-1.0-r0.apk")) {
 		t.Fatal("poison apk must not be stored")
 	}
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
-	if rec.Body.String() != oldIndex {
-		t.Fatalf("index changed after poison PUT:\n%s\nvs\n%s", rec.Body.String(), oldIndex)
-	}
-}
-
-type failIfPresent struct {
-	inner Indexer
-	name  string
-	err   error
-}
-
-func (f failIfPresent) Rebuild(arch, archDir, key, dest string) error {
-	names, err := listAPKs(archDir)
-	if err != nil {
-		return err
-	}
-	for _, n := range names {
-		if n == f.name {
-			return f.err
-		}
-	}
-	return f.inner.Rebuild(arch, archDir, key, dest)
-}
-
-func (f failIfPresent) Merge(arch, workDir, key, dest, source string, apks []string) error {
-	for _, n := range apks {
-		if n == f.name {
-			return f.err
-		}
-	}
-	return f.inner.Merge(arch, workDir, key, dest, source, apks)
-}
-
-func (f failIfPresent) Remove(arch, workDir, key, dest, source string, names []string) error {
-	return f.inner.Remove(arch, workDir, key, dest, source, names)
-}
-
-func TestReindexFailureRollsBackNewAPK(t *testing.T) {
-	s, h := testServer(t)
-	first := dummyAPK("first", "1.0-r0")
-	if rec := putAPK(h, "first-1.0-r0.apk", first, testToken); rec.Code != http.StatusCreated {
-		t.Fatalf("first: %d %s", rec.Code, rec.Body.String())
-	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
-	oldIndex := rec.Body.String()
-
-	s.indexer = failIfPresent{inner: FakeIndexer{}, name: "second-1.0-r0.apk", err: errors.New("forced index failure")}
-	if rec := putAPK(h, "second-1.0-r0.apk", dummyAPK("second", "1.0-r0"), testToken); rec.Code != http.StatusInternalServerError {
-		t.Fatalf("forced fail: got %d want 500; %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatal(rec.Code)
 	}
-	if fileExists(filepath.Join(s.dataDir, "os", "x86_64", "second-1.0-r0.apk")) {
-		t.Fatal("new apk must be deleted when reindex fails")
+	pkgs, _, err := inspectIndexArchive(rec.Body.Bytes())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !fileExists(filepath.Join(s.dataDir, "os", "x86_64", "first-1.0-r0.apk")) {
-		t.Fatal("existing apk must remain")
-	}
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
-	if rec.Body.String() != oldIndex || !strings.Contains(rec.Body.String(), "first-1.0-r0.apk") {
-		t.Fatalf("old index must remain: %q", rec.Body.String())
-	}
-	if strings.Contains(rec.Body.String(), "second-1.0-r0.apk") {
-		t.Fatal("failed apk must not appear in index")
-	}
-
-	s.indexer = FakeIndexer{}
-	if rec := putAPK(h, "third-1.0-r0.apk", dummyAPK("third", "1.0-r0"), testToken); rec.Code != http.StatusCreated {
-		t.Fatalf("later good PUT: %d %s", rec.Code, rec.Body.String())
-	}
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
-	idx := rec.Body.String()
-	if !strings.Contains(idx, "first-1.0-r0.apk") || !strings.Contains(idx, "third-1.0-r0.apk") {
-		t.Fatalf("index after recovery: %q", idx)
-	}
-	if strings.Contains(idx, "second-1.0-r0.apk") {
-		t.Fatal("rolled-back apk leaked into later index")
+	if dropped := droppedPackageIDs(pkgs, []string{"keep-1.0-r0.apk"}); len(dropped) != 0 {
+		t.Fatalf("index changed after poison PUT: %v", pkgs)
 	}
 }
 

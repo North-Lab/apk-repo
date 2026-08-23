@@ -85,14 +85,21 @@ func assertTwoApkIndex(t *testing.T, st Store) {
 	if rec := putAPK(h, "two-1.0-r0.apk", dummyAPK("two", "1.0-r0"), testToken); rec.Code != http.StatusCreated {
 		t.Fatalf("two: %d %s", rec.Code, rec.Body.String())
 	}
+	merged := makeIndexArchive([]string{"one-1.0-r0.apk", "two-1.0-r0.apk"}, true)
+	if rec := putIndex(h, merged, testToken); rec.Code != http.StatusCreated {
+		t.Fatalf("index: %d %s", rec.Code, rec.Body.String())
+	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatal(rec.Code)
 	}
-	idx := rec.Body.String()
-	if !strings.Contains(idx, "one-1.0-r0.apk") || !strings.Contains(idx, "two-1.0-r0.apk") {
-		t.Fatalf("store index: %q", idx)
+	pkgs, _, err := inspectIndexArchive(rec.Body.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dropped := droppedPackageIDs(pkgs, []string{"one-1.0-r0.apk", "two-1.0-r0.apk"}); len(dropped) != 0 {
+		t.Fatalf("store index: %v", pkgs)
 	}
 }
 
@@ -112,17 +119,12 @@ func (r *recordingStore) List(ctx context.Context, prefix string) ([]ObjectInfo,
 	return r.Store.List(ctx, prefix)
 }
 
-func TestSecondPutFetchesOnlyNewApkAndIndex(t *testing.T) {
+func TestPutAPKDoesNotFetchIndexOrOtherApks(t *testing.T) {
 	rec := &recordingStore{Store: NewMemStore()}
-	assertTwoApkIndex(t, rec) // sanity: still lists both
-
-	rec = &recordingStore{Store: NewMemStore()}
 	s, err := NewServer(Config{
 		DataDir:    t.TempDir(),
 		Token:      testToken,
 		BundledKey: writeTempPub(t),
-		SigningKey: writeTempSign(t),
-		Indexer:    FakeIndexer{},
 		Store:      rec,
 		MaxUpload:  1 << 20,
 	})
@@ -138,32 +140,14 @@ func TestSecondPutFetchesOnlyNewApkAndIndex(t *testing.T) {
 		t.Fatalf("two: %d %s", rec2.Code, rec2.Body.String())
 	}
 	for _, g := range rec.gets {
-		if g == "os/x86_64/one-1.0-r0.apk" {
-			t.Fatalf("second PUT fetched the first apk: %v", rec.gets)
+		if g == "os/x86_64/one-1.0-r0.apk" || g == "os/x86_64/APKINDEX.tar.gz" {
+			t.Fatalf("PUT apk must not Get other objects: %v", rec.gets)
 		}
 	}
 	for _, p := range rec.lists {
 		if strings.HasPrefix(p, "os/x86_64") {
-			t.Fatalf("second PUT listed the arch: %v", rec.lists)
+			t.Fatalf("PUT apk listed the arch: %v", rec.lists)
 		}
-	}
-	gotIndex, gotNew := false, false
-	for _, g := range rec.gets {
-		if g == "os/x86_64/APKINDEX.tar.gz" {
-			gotIndex = true
-		}
-		if g == "os/x86_64/two-1.0-r0.apk" {
-			gotNew = true
-		}
-	}
-	if !gotIndex || !gotNew {
-		t.Fatalf("second PUT should Get new apk + existing index, got %v", rec.gets)
-	}
-
-	idx := httptest.NewRecorder()
-	h.ServeHTTP(idx, httptest.NewRequest(http.MethodGet, "/os/x86_64/APKINDEX.tar.gz", nil))
-	if !strings.Contains(idx.Body.String(), "one-1.0-r0.apk") || !strings.Contains(idx.Body.String(), "two-1.0-r0.apk") {
-		t.Fatalf("merged index: %q", idx.Body.String())
 	}
 }
 

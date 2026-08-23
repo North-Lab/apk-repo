@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -37,4 +38,66 @@ func TestFilterAPKINDEXRemovesNamedPackage(t *testing.T) {
 	if strings.Contains(string(out), "P:one") || !strings.Contains(string(out), "P:two") {
 		t.Fatalf("filtered: %q", out)
 	}
+}
+
+func TestValidateUploadedIndex(t *testing.T) {
+	signed := makeIndexArchive([]string{"foo-1.0-r0.apk"}, true)
+	pkgs, err := validateUploadedIndex(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pkgs) != 1 || pkgs[0] != "foo-1.0-r0.apk" {
+		t.Fatalf("signed packages: %v", pkgs)
+	}
+
+	unsigned := makeIndexArchive([]string{"foo-1.0-r0.apk"}, false)
+	if _, err := validateUploadedIndex(unsigned); err != nil {
+		t.Fatalf("unsigned index (no SIGN member) should be accepted: %v", err)
+	}
+
+	if _, err := validateUploadedIndex([]byte("not-gzip")); !errors.Is(err, errNotIndex) {
+		t.Fatalf("junk: %v", err)
+	}
+
+	wrong := indexArchiveWithSigner([]string{"foo-1.0-r0.apk"}, ".SIGN.RSA.other.pub")
+	if _, err := validateUploadedIndex(wrong); !errors.Is(err, errNotIndex) {
+		t.Fatalf("wrong signer: %v", err)
+	}
+}
+
+func TestDroppedPackageIDs(t *testing.T) {
+	existing := []string{"alpha-1.0-r0.apk", "beta-2.0-r0.apk"}
+	if got := droppedPackageIDs(existing, []string{"alpha-1.0-r0.apk", "beta-2.0-r0.apk", "gamma-3.0-r0.apk"}); len(got) != 0 {
+		t.Fatalf("superset dropped %v", got)
+	}
+	got := droppedPackageIDs(existing, []string{"alpha-1.0-r0.apk"})
+	if len(got) != 1 || got[0] != "beta-2.0-r0.apk" {
+		t.Fatalf("drop: %v", got)
+	}
+	if got := droppedPackageIDs(nil, []string{"alpha-1.0-r0.apk"}); len(got) != 0 {
+		t.Fatalf("first upload dropped %v", got)
+	}
+}
+
+func indexArchiveWithSigner(packages []string, signer string) []byte {
+	var text strings.Builder
+	for _, name := range packages {
+		pkg, ver, ok := splitAPKIdentity(name)
+		if !ok {
+			continue
+		}
+		text.WriteString("P:" + pkg + "\nV:" + ver + "\n\n")
+	}
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	body := []byte(text.String())
+	_ = tw.WriteHeader(&tar.Header{Name: "APKINDEX", Mode: 0o644, Size: int64(len(body))})
+	_, _ = tw.Write(body)
+	sig := []byte("test-signature")
+	_ = tw.WriteHeader(&tar.Header{Name: signer, Mode: 0o644, Size: int64(len(sig))})
+	_, _ = tw.Write(sig)
+	_ = tw.Close()
+	_ = gz.Close()
+	return buf.Bytes()
 }

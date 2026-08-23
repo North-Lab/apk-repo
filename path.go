@@ -100,7 +100,7 @@ func archiveDest(dataDir, name, defaultArch string) (dest string, ok bool, err e
 	}
 	base := path.Base(name)
 	if base == ".DS_Store" || base == "APKINDEX.tar.gz" || strings.HasPrefix(name, "__MACOSX/") || isSignSidecar(base) {
-		// Server owns the published index; CI archives must not overwrite it.
+		// Index is uploaded via PUT /os/<arch>/APKINDEX.tar.gz after merge+sign in CI.
 		return "", false, nil
 	}
 	if strings.Contains(name, "..") {

@@ -2,14 +2,16 @@
 
 Self-hosted Wolfi-style APK repository for [North-Lab/builds](https://github.com/North-Lab/builds) custom packages.
 
-CI signs each `.apk`. This server is the source of truth for the **published** `APKINDEX.tar.gz`: after every successful `.apk` PUT or DELETE it rebuilds a full signed index from every `os/<arch>/*.apk` currently in the Store. Do not upload `APKINDEX.tar.gz` from CI — a per-job index would wipe every other package from that arch.
+CI signs each `.apk` and the published `APKINDEX.tar.gz`. This host is store + serve: it does not merge or sign the index. After a successful main package build, CI PUTs the new `.apk` files, GETs the current `APKINDEX.tar.gz` (404 if none), merges new package records locally, signs with the builds key (`.SIGN.RSA.melange.rsa.pub`), and PUTs the CI-signed index.
+
+A per-job index of only that build's packages would wipe the arch. The server **rejects** an index replace that drops any existing package identity (`P:` + `V:`, i.e. `$name-$version-r$epoch.apk`). First upload (no existing index) is OK.
 
 Operational model follows [Creating an Alpine Linux Repository](https://www.erianna.com/creating-a-alpine-linux-repository/) (arch directory + signed `APKINDEX.tar.gz` next to the `.apk` files, public key in the webroot, client repo line is the **base URL without arch**). Adapted for Wolfi/melange:
 
 - No Alpine version channels (`/v3.6/main/…`). Wolfi-flat: `/os/$arch/`.
-- The server runs `melange index` (same tool as builds). CI does not run `melange index` for the remote repo. Local image builds can still index `./packages` for apko.
-- Package identity is melange's `$name-$version-r$epoch.apk`, not `$ver~$arch`.
-- Same filename + different bytes is a hard **409**. Do not overwrite. Increment melange `package.epoch` and publish `$name-$version-r$newEpoch.apk`. Keep the old file.
+- CI owns merge+sign (same key as North-Lab/builds). The host does not run `melange index`.
+- Package identity is `$name-$version-r$epoch.apk`, not `$ver~$arch`.
+- Same apk filename + different bytes is a hard **409**. Do not overwrite. Increment `package.epoch` and publish `$name-$version-r$newEpoch.apk`. Keep the old file.
 
 Wolfi and Alpine share **APKv2** (same `.apk` / `APKINDEX.tar.gz` format) but they are **not ABI-compatible worlds**. Do not mix this repo with Alpine `main`. Consumers keep `https://packages.wolfi.dev/os` for Wolfi deps and add this repo for North-Lab custom packages.
 
@@ -34,9 +36,6 @@ v0 architecture is `x86_64` (builds is linux/amd64 today). Other arch directorie
 ```bash
 cp .env.example .env
 # set PUBLISH_TOKEN to a long random string
-# place the builds private key at secrets/melange.rsa (see Signing key)
-mkdir -p secrets
-# copy MELANGE_SIGNING_KEY / melange.rsa onto the host; do not commit it
 docker compose up --build
 ```
 
@@ -80,17 +79,16 @@ AWS_SECRET_ACCESS_KEY__FILE=/run/secrets/aws_secret
 ```
 
 If access key + secret resolve (env or file), they are passed as static credentials so they do not need to be in the process environment. Otherwise the default AWS chain is used (IRSA, instance role, shared config).
-| `SIGNING_KEY` | Path to the builds RSA private key (PKCS#1 PEM). Required for PUT/DELETE. Empty or missing → **503** on writes; GET still works |
-| `SIGNING_KEY_FILE` | Host path compose bind-mounts at `/secrets/melange.rsa` (default `./secrets/melange.rsa`) |
-| `MELANGE_BIN` | `melange` binary used to rebuild the index (default `/usr/bin/melange` in the image) |
+
+| Variable | Purpose |
+| --- | --- |
+| `SIGNING_KEY` | Optional. Not required in production. CI has `MELANGE_SIGNING_KEY`; the apk-repo host does not |
 | `DOMAIN` | Hostname for automatic HTTPS (empty for local HTTP) |
 | `AUTO_HTTPS` | `on` / `off`. Default `on` when `DOMAIN` is set, `off` otherwise. Compose sets `off`. `on` without `DOMAIN` stays off. |
 | `CLOUDFLARE_API_TOKEN` | Cloudflare API token with **Zone.Zone:Read** and **Zone.DNS:Edit** on the zone. Enables DNS-01. Never commit. |
 | `CF_API_TOKEN` | Alias for `CLOUDFLARE_API_TOKEN` (name used in the caddy-dns/cloudflare README) |
 
-No secrets belong in git. Keep this GitHub repository private. Never commit `secrets/melange.rsa`.
-
-Create `secrets/melange.rsa` **before** `docker compose up`. Compose bind-mounts that path; a missing source is created as a directory and `SIGNING_KEY` will not be a PEM file.
+No secrets belong in git. Keep this GitHub repository private.
 
 ### Public key
 
@@ -106,13 +104,13 @@ gh api repos/North-Lab/builds/contents/keys/melange.rsa.pub \
 
 ### Signing key
 
-The server signs `APKINDEX.tar.gz` with the **same** RSA key builds uses. Public filename stays `melange.rsa.pub` so `.SIGN.RSA.melange.rsa.pub` matches.
+`MELANGE_SIGNING_KEY` lives in North-Lab/builds CI. The apk-repo host does **not** need the private key. Public filename stays `melange.rsa.pub` so `.SIGN.RSA.melange.rsa.pub` inside the CI-signed index matches.
 
-Mount the private key via compose (read-only volume). Do not invent a new keypair. PKCS#1 PEM is what builds writes (`write-melange-key.sh`). PKCS#8 is accepted and converted to PKCS#1 the same way. Encrypted keys are rejected.
+`SIGNING_KEY` on this host is optional (admin helper only). Do not invent a new keypair.
 
 ## Caddy
 
-`apk-repo` imports [`github.com/caddyserver/caddy/v2`](https://github.com/caddyserver/caddy) and starts it from `main` with `caddy.Run`. A small `http.handlers.apk_repo` module serves the existing mux (GET `/os/**`, PUT/DELETE, auth, reindex). [`github.com/caddy-dns/cloudflare`](https://github.com/caddy-dns/cloudflare) is compiled in (`import _`) — the library equivalent of `xcaddy build --with github.com/caddy-dns/cloudflare`. There is no separate `caddy`/`nginx` container.
+`apk-repo` imports [`github.com/caddyserver/caddy/v2`](https://github.com/caddyserver/caddy) and starts it from `main` with `caddy.Run`. A small `http.handlers.apk_repo` module serves the existing mux (GET `/os/**`, PUT/DELETE, auth). [`github.com/caddy-dns/cloudflare`](https://github.com/caddy-dns/cloudflare) is compiled in (`import _`) — the library equivalent of `xcaddy build --with github.com/caddy-dns/cloudflare`. There is no separate `caddy`/`nginx` container.
 
 | Mode | Env | Listen / challenge |
 | --- | --- | --- |
@@ -144,39 +142,31 @@ Public (no auth):
 
 Authenticated (`Authorization: Bearer $PUBLISH_TOKEN`):
 
-- `PUT /os/<arch>/<name>.apk` — store an apk, then rebuild that arch's full signed index
-- `DELETE /os/<arch>/<name>.apk` — remove an apk, then rebuild
-- `POST /publish` — tar, tar.gz, or zip of `packages/<arch>/*.apk` (or `<arch>/`, or files at the archive root with `?arch=x86_64`). `APKINDEX.tar.gz` members are ignored
+- `PUT /os/<arch>/<name>.apk` — store an apk (no reindex)
+- `PUT /os/<arch>/APKINDEX.tar.gz` — store a CI-signed index (token required; drop-guard)
+- `DELETE /os/<arch>/<name>.apk` — remove an apk (does not rewrite the index)
+- `POST /publish` — tar, tar.gz, or zip of `packages/<arch>/*.apk` (or `<arch>/`, or files at the archive root with `?arch=x86_64`). `APKINDEX.tar.gz` members are ignored; PUT the index separately
 
-Writes reject path traversal, sidecar `.SIGN.*` names, and anything that is not a plausible APKv2 `*.apk` (concatenated gzip with `.PKGINFO`). Junk is **400** and is not stored. **PUT of `APKINDEX.tar.gz` is rejected** (400) with an error that the server owns the index.
+Writes reject path traversal, sidecar `.SIGN.*` names, and anything that is not a plausible APKv2 `*.apk` (concatenated gzip with `.PKGINFO`). Junk is **400** and is not stored.
 
-Same `name-version-epoch` filename + **different contents** is a hard **409** (JSON: filename, existing/uploaded sha256, hint to increment `package.epoch`). That is how CI learns a toolchain/dep rebuild needs a new epoch. Identical bytes are idempotent (200) and still trigger a rebuild. `publish.sh` prints the 409 body and exits; it does not retry.
+**PUT `APKINDEX.tar.gz`** must look like a signed index (`APKINDEX` member; `.SIGN.RSA.melange.rsa.pub` if a signature member is present). The new package set must be a **superset** of the existing catalog. A one-package index over a two-package catalog is **409** (JSON lists `dropped`). First upload (no existing index) is accepted.
 
-A new apk is written through Store, then the index is rebuilt and Put only on success. If validate or reindex fails for a **new** file, that object is deleted and the previous `APKINDEX.tar.gz` is left untouched so one poison package cannot 500 every later publish on that arch.
+Same apk `name-version-epoch` filename + **different contents** is a hard **409** (JSON: filename, existing/uploaded sha256, hint to increment `package.epoch`). Identical apk bytes are 200. `publish.sh` prints the 409 body and exits; it does not retry.
 
-PUT/DELETE without a configured `SIGNING_KEY` return **503**. GET is unaffected. `SIGNING_KEY` stays on a local secret mount — it is never stored in S3.
+`SIGNING_KEY` is **not** required. GET, apk PUT, and index PUT work without it.
 
-Concurrent publishes of the same arch take a per-arch mutex around write + `melange index`. That lock is in-process only: **do not run two replicas against one bucket**.
+The per-arch mutex is in-process only: **do not run two replicas against one bucket**.
 
-## How the index is rebuilt
+## How the index is published
 
-Reindex is incremental so a publish does not pull the whole arch tree onto the VM.
+CI owns merge+sign. After a successful main package build:
 
-**PUT:** scratch gets only the new `.apk` plus the current `os/<arch>/APKINDEX.tar.gz` (if any). Then:
+1. PUT only the new signed `.apk` files
+2. GET current `APKINDEX.tar.gz` (tiny; 404 if none)
+3. Merge new package records into that catalog locally, sign with the builds key (`.SIGN.RSA.melange.rsa.pub`)
+4. PUT the CI-signed `APKINDEX.tar.gz`
 
-```bash
-# first package for the arch
-melange index -o APKINDEX.tar.gz -a <arch> --signing-key $SIGNING_KEY new.apk
-
-# later publishes
-melange index -o APKINDEX.tar.gz -a <arch> --signing-key $SIGNING_KEY --merge --source APKINDEX.tar.gz new.apk
-```
-
-**DELETE:** download the current index only, drop that filename from `APKINDEX`, and re-sign with `melange sign-index --signing-key $SIGNING_KEY --force APKINDEX.tar.gz`. Other `.apk` objects stay in the Store and are not downloaded.
-
-Scratch is removed afterwards. Index objects get `Cache-Control: no-store`; `.apk` objects are immutable. A full-tree List+download is a logged fallback only if the installed `melange` cannot `--merge` (old binary).
-
-The image copies `melange` from `cgr.dev/chainguard/melange`. `scripts/reindex.sh` is an operator full-tree repair for a local directory — not the default publish path.
+The host stores and serves those objects. It does not download other `.apk` files and does not run `melange index`. `scripts/reindex.sh` is an optional local helper if you have a signing key on an admin machine — not the production path.
 
 Alpine `apk index` + `abuild-sign` would also produce a valid APKv2 index; this repo prefers `melange` to match North-Lab/builds.
 
@@ -190,9 +180,9 @@ export PUBLISH_TOKEN=...   # store as an Actions secret
 ./scripts/publish.sh packages
 ```
 
-`publish.sh` PUTs `*.apk` only. It does not upload `APKINDEX.tar.gz` or `.SIGN.*` sidecars. Do not run `melange index` in CI for the remote repo — a job-local index would list only that job's packages.
+`publish.sh` PUTs `*.apk` first, then `APKINDEX.tar.gz` if present. CI must merge and sign the index (builds has `MELANGE_SIGNING_KEY`) before upload. A job-local index of only that job's packages is rejected by the drop-guard.
 
-Local image builds can still run `melange index` over `./packages` for apko. That local tree is not what this server serves.
+Local image builds can still index `./packages` for apko. That local tree is not what this server serves.
 
 Example later step for North-Lab/builds (do not put the token in the workflow file):
 
@@ -242,13 +232,13 @@ Do not pass `--allow-untrusted`. The key filename in `/etc/apk/keys/` must stay 
 - Not a package builder (see North-Lab/builds)
 - Not an Alpine CDN, Alpine `main` mirror, or Wolfi cache
 - Not a version-picker script: keep files, bump epoch to replace
-- Not a place to upload a CI-built `APKINDEX.tar.gz`
+- Not a package index signer: CI owns merge+sign; the host stores the result
 
 ## Develop
 
 ```bash
 go test -tags=nobadger,nomysql,nopgx ./...
-PUBLISH_TOKEN=dev SIGNING_KEY=./secrets/melange.rsa DATA_DIR=./data PORT=8080 AUTO_HTTPS=off go run .
+PUBLISH_TOKEN=dev DATA_DIR=./data PORT=8080 AUTO_HTTPS=off go run .
 ```
 
-Unit tests inject a fake indexer that writes a deterministic listing of every apk basename. `MelangeIndexArgs` and `scripts/reindex.sh` pin the real `melange index` command.
+Unit tests cover apk PUT without reindex, drop-guard (one-package index over a two-package catalog is 409), and startup without `SIGNING_KEY`.
