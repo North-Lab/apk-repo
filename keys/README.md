@@ -6,20 +6,15 @@ It is not a new keypair. apk verifies `.SIGN.RSA.<pubkey-filename>` inside
 and is served at `/os/melange.rsa.pub`.
 
 The matching **private** key is the builds Actions secret
-`MELANGE_SIGNING_KEY` (on-disk name `melange.rsa`). This server uses that
-same key to sign the published index after each `.apk` PUT or DELETE.
-Mount it at `$SIGNING_KEY` (compose: `/secrets/melange.rsa`). Never commit
-the private key.
-
-PKCS#1 PEM is what builds writes. PKCS#8 is converted to PKCS#1 the same
-way as builds' `write-melange-key.sh`. Encrypted keys are rejected.
+`MELANGE_SIGNING_KEY` (on-disk name `melange.rsa`). CI uses that key to
+sign the published index. The apk-repo host does not need it.
 
 Source of the public key (private repo; use `gh` if raw GitHub is 404):
 
 https://raw.githubusercontent.com/North-Lab/builds/main/keys/melange.rsa.pub
 
-The server copies the public key to `$DATA_DIR/os/melange.rsa.pub` on first
-start if the data volume does not already have one.
+The server copies the public key to `os/melange.rsa.pub` in the Store on
+first start if missing.
 
 The signature is inside `APKINDEX.tar.gz`; there are no sidecar
 `.SIGN.RSA.*` files on disk.

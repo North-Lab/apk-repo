@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Upload *.apk files from a local packages/<arch>/ tree to apk-repo.
-# Do not upload APKINDEX.tar.gz — the server rebuilds a full signed index
-# from every .apk currently on disk for that arch.
+# Upload *.apk files from a local packages/<arch>/ tree to apk-repo, then
+# APKINDEX.tar.gz if the caller already built one (CI merge+sign).
+# This script does not generate or sign an index.
 set -euo pipefail
 
 usage() {
@@ -12,7 +12,8 @@ packages-dir may be:
   packages/           directory of arch folders (x86_64, aarch64, ...)
   packages/x86_64     a single arch folder of .apk files
 
-Only *.apk files are uploaded. APKINDEX.tar.gz is ignored (the server owns it).
+Uploads *.apk first, then APKINDEX.tar.gz when present. CI must merge and
+sign the index with the builds key before calling this script.
 
 Environment:
   REPO_URL        repository base URL (default http://127.0.0.1:${PORT:-8080})
@@ -58,7 +59,7 @@ upload_file() {
     --data-binary "@${file}" \
     "${REPO_URL}/os/${arch}/${name}")" || true
   if [[ "$code" == "409" ]]; then
-    echo "publish.sh: 409 conflict for ${name} — bump package.epoch and rebuild; do not retry these bytes" >&2
+    echo "publish.sh: 409 for ${name}" >&2
     cat "$body" >&2
     rm -f "$body"
     exit 1
@@ -78,6 +79,7 @@ upload_arch_dir() {
   local dir="$2"
   local file name
   local -a apks
+  local index=""
   apks=()
 
   shopt -s nullglob
@@ -85,18 +87,20 @@ upload_arch_dir() {
     [[ -f "$file" ]] || continue
     apks+=("$file")
   done
+  if [[ -f "$dir/APKINDEX.tar.gz" ]]; then
+    index="$dir/APKINDEX.tar.gz"
+  fi
   for file in "$dir"/*; do
     [[ -f "$file" ]] || continue
     name="$(basename "$file")"
-    if [[ "$name" == "APKINDEX.tar.gz" ]]; then
-      echo "skip $name (server owns the index)" >&2
-    elif [[ "$name" != *.apk ]]; then
-      echo "skip $name" >&2
+    if [[ "$name" == "APKINDEX.tar.gz" || "$name" == *.apk ]]; then
+      continue
     fi
+    echo "skip $name" >&2
   done
   shopt -u nullglob
 
-  if [[ ${#apks[@]} -eq 0 ]]; then
+  if [[ ${#apks[@]} -eq 0 && -z "$index" ]]; then
     echo "publish.sh: no .apk files in $dir" >&2
     return 1
   fi
@@ -104,6 +108,9 @@ upload_arch_dir() {
   for file in "${apks[@]}"; do
     upload_file "$arch" "$file"
   done
+  if [[ -n "$index" ]]; then
+    upload_file "$arch" "$index"
+  fi
 }
 
 has_apk=0

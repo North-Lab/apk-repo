@@ -45,8 +45,7 @@ services:
       PUBLISH_TOKEN: ${PUBLISH_TOKEN:-}
       DATA_DIR: /data
       BUNDLED_KEY: /usr/share/apk-repo/melange.rsa.pub
-      SIGNING_KEY: /secrets/melange.rsa
-      MELANGE_BIN: /usr/bin/melange
+      # SIGNING_KEY is optional. Production CI signs APKINDEX; the host does not.
       DOMAIN: ${DOMAIN:-}
       AUTO_HTTPS: ${AUTO_HTTPS:-off}
       CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
@@ -70,9 +69,6 @@ services:
       AWS_CONFIG_FILE: ${AWS_CONFIG_FILE:-}
     volumes:
       - apk-data:/data
-      # Same RSA private key as North-Lab/builds (MELANGE_SIGNING_KEY / melange.rsa).
-      # Create this file before `compose up` — a missing bind-mount source becomes a directory.
-      - ${SIGNING_KEY_FILE:-./secrets/melange.rsa}:/secrets/melange.rsa:ro
     depends_on:
       minio-init:
         condition: service_completed_successfully

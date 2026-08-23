@@ -1,21 +1,16 @@
 #!/usr/bin/env bash
-# Full-tree repair: rebuild a signed APKINDEX.tar.gz from every .apk in a
-# local arch directory. The server does *not* do this on publish.
+# Optional admin helper: rebuild a signed APKINDEX.tar.gz from every .apk in a
+# local arch directory. Production CI owns merge+sign; the apk-repo host does
+# not run this on publish.
 #
-# Default publish path (incremental):
-#   PUT:    melange index -o APKINDEX.tar.gz -a <arch> --signing-key $KEY \
-#             --merge --source APKINDEX.tar.gz new.apk
-#   DELETE: filter that name out of APKINDEX, then
-#             melange sign-index --signing-key $KEY --force APKINDEX.tar.gz
-#
-# Use this script only to repair a local tree outside the HTTP API:
+#   melange index -o APKINDEX.tar.gz -a <arch> --signing-key $SIGNING_KEY *.apk
 #
 # Usage: reindex.sh <arch-dir> <arch> <signing-key>
 set -euo pipefail
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" || $# -lt 3 ]]; then
   echo "Usage: reindex.sh <arch-dir> <arch> <signing-key>" >&2
-  echo "Example: reindex.sh /data/os/x86_64 x86_64 /secrets/melange.rsa" >&2
+  echo "Example: reindex.sh ./packages/x86_64 x86_64 ./secrets/melange.rsa" >&2
   exit 2
 fi
 
@@ -52,7 +47,6 @@ rm -f "$tmp"
   for f in *.apk; do
     names+=("$f")
   done
-  # Same argv as MelangeIndexArgs / MelangeIndexer.
   "$MELANGE_BIN" index -o "$(basename "$tmp")" -a "$ARCH" --signing-key "$SIGNING_KEY" "${names[@]}"
 )
 mv -f "$tmp" "$dest"

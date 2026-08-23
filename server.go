@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"os"
 	"path"
-	"path/filepath"
 	"strings"
 	"sync"
 )
@@ -27,9 +26,7 @@ const (
 
 var (
 	errConflict      = errors.New("package already exists with different contents")
-	errNoSigningKey  = errors.New("SIGNING_KEY is not configured; the server cannot rebuild APKINDEX")
-	errIndexOwned    = errors.New("the server owns APKINDEX.tar.gz; upload .apk files only")
-	errIndexOwnedDel = errors.New("the server owns APKINDEX.tar.gz; delete .apk files only")
+	errIndexOwnedDel = errors.New("delete .apk files only; replace APKINDEX.tar.gz with PUT")
 )
 
 type apkConflict struct {
@@ -211,15 +208,15 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	var b strings.Builder
 	b.WriteString("<!doctype html><meta charset=utf-8><title>North-Lab APK repo</title>")
 	b.WriteString("<h1>North-Lab APK repository</h1>")
-	b.WriteString("<p>HTTP store for Wolfi-style packages signed by North-Lab/builds. Traffic is served by in-process Caddy (one binary) through the Store backend. After each successful <code>.apk</code> PUT or DELETE the server rebuilds a full signed <code>APKINDEX.tar.gz</code> from every package for that arch. Do not upload an index from CI.</p>")
+	b.WriteString("<p>HTTP store for Wolfi-style packages signed by North-Lab/builds. Traffic is served by in-process Caddy (one binary) through the Store backend. CI uploads signed <code>.apk</code> files, then a merged signed <code>APKINDEX.tar.gz</code>. The host does not rebuild the index.</p>")
 	b.WriteString("<ul>")
 	b.WriteString("<li>Public GET <code>/os/&lt;arch&gt;/…</code> and <code>/os/melange.rsa.pub</code></li>")
 	b.WriteString("<li>Authenticated PUT/DELETE of <code>.apk</code> files (Bearer <code>PUBLISH_TOKEN</code>)</li>")
+	b.WriteString("<li>Authenticated PUT of a CI-signed <code>APKINDEX.tar.gz</code> (drop-guard: must be a superset)</li>")
 	b.WriteString("<li>Optional <code>POST /publish</code> of a packages/ archive (<code>.apk</code> only)</li>")
 	b.WriteString("</ul>")
 	fmt.Fprintf(&b, "<p>Public key present: <strong>%t</strong></p>", hasKey)
 	fmt.Fprintf(&b, "<p>Store: <strong>%s</strong> (single-writer; do not run two replicas against one bucket)</p>", html.EscapeString(s.storeKind))
-	fmt.Fprintf(&b, "<p>Signing key configured: <strong>%t</strong></p>", s.signingKeyReady())
 	b.WriteString("<p>Architectures:</p><ul>")
 	if len(arches) == 0 {
 		b.WriteString("<li><em>empty — publish an arch directory to populate /os</em></li>")
@@ -295,32 +292,22 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
-	if name == "APKINDEX.tar.gz" {
-		http.Error(w, errIndexOwned.Error()+"\n", http.StatusBadRequest)
-		return
-	}
-	if !s.requireSigningKey(w) {
-		return
-	}
-	key, err := objectKey(r.PathValue("arch"), name)
+	arch := r.PathValue("arch")
+	key, err := objectKey(arch, name)
 	if err != nil {
 		http.Error(w, err.Error()+"\n", http.StatusBadRequest)
 		return
 	}
-	arch := r.PathValue("arch")
 	unlock := s.lockArch(arch)
 	defer unlock()
 
-	outcome, err := s.writeObject(r.Context(), key, r.Body, isAPK(name))
-	if err != nil {
-		s.writeError(w, err)
-		return
+	var outcome storeOutcome
+	if name == "APKINDEX.tar.gz" {
+		outcome, err = s.writeIndex(r.Context(), key, r.Body)
+	} else {
+		outcome, err = s.writeObject(r.Context(), key, r.Body, isAPK(name))
 	}
-	// Reindex even on identical bytes so a previous failed rebuild can heal.
-	if err := s.reindexPut(r.Context(), arch, []string{name}); err != nil {
-		if outcome == storedCreated {
-			_ = s.store.Delete(r.Context(), key)
-		}
+	if err != nil {
 		s.writeError(w, err)
 		return
 	}
@@ -339,9 +326,6 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if name == "APKINDEX.tar.gz" {
 		http.Error(w, errIndexOwnedDel.Error()+"\n", http.StatusBadRequest)
-		return
-	}
-	if !s.requireSigningKey(w) {
 		return
 	}
 	key, err := objectKey(r.PathValue("arch"), name)
@@ -365,19 +349,12 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error\n", http.StatusInternalServerError)
 		return
 	}
-	if err := s.reindexDelete(r.Context(), arch, []string{name}); err != nil {
-		s.writeError(w, err)
-		return
-	}
 	s.log.Info("deleted", "key", key)
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAuth(w, r) {
-		return
-	}
-	if !s.requireSigningKey(w) {
 		return
 	}
 	arch := r.URL.Query().Get("arch")
@@ -391,15 +368,6 @@ func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, err)
 		return
 	}
-	for arch, names := range groupUploadedByArch(uploaded) {
-		unlock := s.lockArch(arch)
-		err := s.reindexPut(r.Context(), arch, names)
-		unlock()
-		if err != nil {
-			s.writeError(w, err)
-			return
-		}
-	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(map[string]any{"uploaded": uploaded})
@@ -412,203 +380,64 @@ func (s *Server) lockArch(arch string) func() {
 	return mu.Unlock
 }
 
-func (s *Server) signingKeyReady() bool {
-	return s.signingKey != "" && fileExists(s.signingKey)
-}
-
-func (s *Server) requireSigningKey(w http.ResponseWriter) bool {
-	if s.signingKeyReady() {
-		return true
-	}
-	http.Error(w, errNoSigningKey.Error()+"\n", http.StatusServiceUnavailable)
-	return false
-}
-
-func (s *Server) reindexPut(ctx context.Context, arch string, apkNames []string) error {
-	if !s.signingKeyReady() {
-		return errNoSigningKey
-	}
-	if len(apkNames) == 0 {
-		return nil
-	}
-	scratch, err := os.MkdirTemp("", "apk-reindex-*")
+func (s *Server) writeIndex(ctx context.Context, key string, body io.Reader) (storeOutcome, error) {
+	limited := http.MaxBytesReader(nil, io.NopCloser(body), s.maxUpload)
+	data, err := io.ReadAll(limited)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	defer os.RemoveAll(scratch)
-
-	indexKey := "os/" + arch + "/APKINDEX.tar.gz"
-	source := filepath.Join(scratch, "APKINDEX.tar.gz")
-	if _, err := s.fetchObject(ctx, indexKey, source); err != nil && !errors.Is(err, errNotFound) {
-		return err
+	uploaded, err := validateUploadedIndex(data)
+	if err != nil {
+		return 0, err
 	}
-	for _, name := range apkNames {
-		if !isAPK(name) {
-			continue
-		}
-		key, err := objectKey(arch, name)
+	existing, err := s.existingIndexPackages(ctx, key)
+	if err != nil {
+		return 0, err
+	}
+	if dropped := droppedPackageIDs(existing, uploaded); len(dropped) > 0 {
+		return 0, &indexDropError{Dropped: dropped}
+	}
+	newSum := sha256.Sum256(data)
+	if info, err := s.store.Head(ctx, key); err == nil {
+		oldSum, err := s.existingSHA(ctx, key, info)
 		if err != nil {
-			return err
+			return 0, err
 		}
-		if err := s.fetchObjectRequired(ctx, key, filepath.Join(scratch, name)); err != nil {
-			return err
+		if bytes.Equal(oldSum, newSum[:]) {
+			return storedUnchanged, nil
 		}
+	} else if !errors.Is(err, errNotFound) {
+		return 0, err
 	}
-	dest := filepath.Join(scratch, "APKINDEX.out.tar.gz")
-	sourceArg := ""
-	if fileExists(source) {
-		sourceArg = source
+	if err := s.store.Put(ctx, key, bytes.NewReader(data), int64(len(data)), PutOpts{
+		ContentType:  contentType("APKINDEX.tar.gz"),
+		CacheControl: cacheControl("APKINDEX.tar.gz"),
+		SHA256:       hex.EncodeToString(newSum[:]),
+	}); err != nil {
+		return 0, err
 	}
-	if err := s.indexer.Merge(arch, scratch, s.signingKey, dest, sourceArg, apkNames); err != nil {
-		if isUnsupportedIncremental(err) {
-			s.log.Warn("incremental merge unsupported; falling back to full-tree reindex", "arch", arch, "err", err)
-			return s.reindexFull(ctx, arch)
-		}
-		return err
-	}
-	return s.commitIndex(ctx, indexKey, dest)
+	return storedCreated, nil
 }
 
-func (s *Server) reindexDelete(ctx context.Context, arch string, names []string) error {
-	if !s.signingKeyReady() {
-		return errNoSigningKey
-	}
-	scratch, err := os.MkdirTemp("", "apk-reindex-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(scratch)
-
-	indexKey := "os/" + arch + "/APKINDEX.tar.gz"
-	source := filepath.Join(scratch, "APKINDEX.tar.gz")
-	ok, err := s.fetchObject(ctx, indexKey, source)
-	if err != nil && !errors.Is(err, errNotFound) {
-		return err
-	}
-	if !ok {
-		return s.deleteIndex(ctx, indexKey)
-	}
-	dest := filepath.Join(scratch, "APKINDEX.out.tar.gz")
-	if err := s.indexer.Remove(arch, scratch, s.signingKey, dest, source, names); err != nil {
-		if isUnsupportedIncremental(err) {
-			s.log.Warn("incremental remove unsupported; falling back to full-tree reindex", "arch", arch, "err", err)
-			return s.reindexFull(ctx, arch)
-		}
-		return err
-	}
-	return s.commitIndex(ctx, indexKey, dest)
-}
-
-// reindexFull downloads every apk for arch. Used only when incremental
-// merge/remove cannot produce a signed index (old melange without --merge).
-func (s *Server) reindexFull(ctx context.Context, arch string) error {
-	prefix := "os/" + arch + "/"
-	objs, err := s.store.List(ctx, prefix)
-	if err != nil {
-		return err
-	}
-	scratch, err := os.MkdirTemp("", "apk-reindex-full-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(scratch)
-
-	var apks []string
-	for _, o := range objs {
-		name := path.Base(o.Key)
-		if !isAPK(name) {
-			continue
-		}
-		if err := s.fetchObjectRequired(ctx, o.Key, filepath.Join(scratch, name)); err != nil {
-			return err
-		}
-		apks = append(apks, name)
-	}
-	indexKey := prefix + "APKINDEX.tar.gz"
-	dest := filepath.Join(scratch, "APKINDEX.tar.gz")
-	if len(apks) == 0 {
-		return s.deleteIndex(ctx, indexKey)
-	}
-	if err := s.indexer.Rebuild(arch, scratch, s.signingKey, dest); err != nil {
-		return err
-	}
-	return s.commitIndex(ctx, indexKey, dest)
-}
-
-func (s *Server) fetchObject(ctx context.Context, key, dest string) (bool, error) {
+func (s *Server) existingIndexPackages(ctx context.Context, key string) ([]string, error) {
 	rc, _, err := s.store.Get(ctx, key)
 	if err != nil {
 		if errors.Is(err, errNotFound) {
-			return false, errNotFound
+			return nil, nil
 		}
-		return false, err
+		return nil, err
 	}
 	defer rc.Close()
 	data, err := io.ReadAll(rc)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	if err := os.WriteFile(dest, data, 0o644); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func (s *Server) fetchObjectRequired(ctx context.Context, key, dest string) error {
-	ok, err := s.fetchObject(ctx, key, dest)
+	pkgs, _, err := inspectIndexArchive(data)
 	if err != nil {
-		return err
+		// Treat a stored but unreadable index as empty so a valid CI index can heal it.
+		return nil, nil
 	}
-	if !ok {
-		return errNotFound
-	}
-	return nil
-}
-
-func (s *Server) commitIndex(ctx context.Context, indexKey, dest string) error {
-	if !fileExists(dest) {
-		return s.deleteIndex(ctx, indexKey)
-	}
-	idx, err := os.ReadFile(dest)
-	if err != nil {
-		return err
-	}
-	return s.store.Put(ctx, indexKey, bytes.NewReader(idx), int64(len(idx)), PutOpts{
-		ContentType:  contentType("APKINDEX.tar.gz"),
-		CacheControl: cacheControl("APKINDEX.tar.gz"),
-	})
-}
-
-func (s *Server) deleteIndex(ctx context.Context, indexKey string) error {
-	if err := s.store.Delete(ctx, indexKey); err != nil && !errors.Is(err, errNotFound) {
-		return err
-	}
-	return nil
-}
-
-func groupUploadedByArch(uploaded []string) map[string][]string {
-	out := make(map[string][]string)
-	seen := make(map[string]map[string]struct{})
-	for _, p := range uploaded {
-		p = strings.Trim(filepath.ToSlash(p), "/")
-		parts := strings.Split(p, "/")
-		if len(parts) < 3 || parts[0] != "os" {
-			continue
-		}
-		arch, name := parts[1], parts[2]
-		if !isAPK(name) {
-			continue
-		}
-		if seen[arch] == nil {
-			seen[arch] = make(map[string]struct{})
-		}
-		if _, ok := seen[arch][name]; ok {
-			continue
-		}
-		seen[arch][name] = struct{}{}
-		out[arch] = append(out[arch], name)
-	}
-	return out
+	return pkgs, nil
 }
 
 func (s *Server) writeObject(ctx context.Context, key string, body io.Reader, immutable bool) (storeOutcome, error) {
@@ -749,6 +578,25 @@ func (s *Server) writeConflict(w http.ResponseWriter, err error) {
 	})
 }
 
+func (s *Server) writeIndexDrop(w http.ResponseWriter, err error) {
+	var d *indexDropError
+	dropped := []string{}
+	if errors.As(err, &d) {
+		dropped = d.Dropped
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusConflict)
+	_ = json.NewEncoder(w).Encode(struct {
+		Error   string   `json:"error"`
+		Dropped []string `json:"dropped"`
+		Hint    string   `json:"hint"`
+	}{
+		Error:   "index would drop packages",
+		Dropped: dropped,
+		Hint:    "GET the current APKINDEX.tar.gz, merge new records, and PUT a superset",
+	})
+}
+
 func (s *Server) writeError(w http.ResponseWriter, err error) {
 	switch {
 	case err == nil:
@@ -757,13 +605,13 @@ func (s *Server) writeError(w http.ResponseWriter, err error) {
 		http.Error(w, "payload too large\n", http.StatusRequestEntityTooLarge)
 	case os.IsNotExist(err), errors.Is(err, errNotFound):
 		http.NotFound(w, nil)
-	case errors.Is(err, errNotAPK):
+	case errors.Is(err, errNotAPK), errors.Is(err, errNotIndex):
 		http.Error(w, err.Error()+"\n", http.StatusBadRequest)
 	case errors.Is(err, errConflict):
 		s.writeConflict(w, err)
-	case errors.Is(err, errNoSigningKey):
-		http.Error(w, err.Error()+"\n", http.StatusServiceUnavailable)
-	case errors.Is(err, errIndexOwned), errors.Is(err, errIndexOwnedDel):
+	case errors.As(err, new(*indexDropError)):
+		s.writeIndexDrop(w, err)
+	case errors.Is(err, errIndexOwnedDel):
 		http.Error(w, err.Error()+"\n", http.StatusBadRequest)
 	default:
 		msg := err.Error()
