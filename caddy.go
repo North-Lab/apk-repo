@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	_ "github.com/caddy-dns/cloudflare"
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	_ "github.com/caddyserver/caddy/v2/modules/standard"
@@ -45,10 +46,11 @@ func (h *apkRepoHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, _ cad
 var _ caddyhttp.MiddlewareHandler = (*apkRepoHandler)(nil)
 
 type caddyListenOpts struct {
-	Listen    string // e.g. :8080 or 127.0.0.1:0
-	Domain    string
-	AutoHTTPS bool
-	DataDir   string
+	Listen          string // e.g. :8080 or 127.0.0.1:0
+	Domain          string
+	AutoHTTPS       bool
+	DataDir         string
+	CloudflareToken string // DNS-01 via caddy-dns/cloudflare when AutoHTTPS is on
 }
 
 func parseAutoHTTPS(domain, raw string) bool {
@@ -110,6 +112,17 @@ func buildCaddyConfig(opts caddyListenOpts) (*caddy.Config, error) {
 		return nil, err
 	}
 
+	apps := caddy.ModuleMap{
+		"http": httpJSON,
+	}
+	if opts.AutoHTTPS && opts.Domain != "" && opts.CloudflareToken != "" {
+		tlsJSON, err := json.Marshal(cloudflareDNSTLSApp(opts.Domain))
+		if err != nil {
+			return nil, err
+		}
+		apps["tls"] = tlsJSON
+	}
+
 	storageRoot := filepath.Join(opts.DataDir, "caddy")
 	if err := os.MkdirAll(storageRoot, 0o755); err != nil {
 		return nil, err
@@ -125,10 +138,57 @@ func buildCaddyConfig(opts caddyListenOpts) (*caddy.Config, error) {
 	return &caddy.Config{
 		Admin:      &caddy.AdminConfig{Disabled: true},
 		StorageRaw: storageJSON,
-		AppsRaw: caddy.ModuleMap{
-			"http": httpJSON,
-		},
+		AppsRaw:    apps,
 	}, nil
+}
+
+// cloudflareDNSTLSApp is the JSON equivalent of:
+//
+//	tls {
+//	    dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+//	}
+//
+// HTTP-01 / TLS-ALPN are disabled so issuance works when :80 is not public
+// (typical when the zone is proxied through Cloudflare).
+func cloudflareDNSTLSApp(domain string) map[string]any {
+	issuer := map[string]any{
+		"module": "acme",
+		"challenges": map[string]any{
+			"http":     map[string]any{"disabled": true},
+			"tls-alpn": map[string]any{"disabled": true},
+			"dns": map[string]any{
+				"provider": map[string]any{
+					"name":      "cloudflare",
+					"api_token": "{env.CLOUDFLARE_API_TOKEN}",
+				},
+				"resolvers": []string{"1.1.1.1"},
+			},
+		},
+	}
+	return map[string]any{
+		"automation": map[string]any{
+			"policies": []map[string]any{
+				{
+					"subjects": []string{domain},
+					"issuers":  []map[string]any{issuer},
+				},
+			},
+		},
+	}
+}
+
+// cloudflareTokenFromEnv prefers CLOUDFLARE_API_TOKEN, then CF_API_TOKEN
+// (the name the plugin README uses). The JSON issuer always references
+// {env.CLOUDFLARE_API_TOKEN}, so a CF-only token is copied there.
+func cloudflareTokenFromEnv() string {
+	tok := strings.TrimSpace(os.Getenv("CLOUDFLARE_API_TOKEN"))
+	if tok == "" {
+		tok = strings.TrimSpace(os.Getenv("CF_API_TOKEN"))
+	}
+	if tok != "" && os.Getenv("CLOUDFLARE_API_TOKEN") == "" {
+		_ = os.Setenv("CLOUDFLARE_API_TOKEN", tok)
+	}
+	return tok
 }
 
 func startCaddy(s *Server, opts caddyListenOpts) error {

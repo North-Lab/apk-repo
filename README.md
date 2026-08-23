@@ -42,7 +42,7 @@ docker compose up --build
 
 That serves an empty repo on `http://127.0.0.1:8080` through **in-process Caddy** (one binary, one image — not a sidecar). Persist packages in the `apk-data` volume.
 
-Local/dev is HTTP-only (`AUTO_HTTPS=off`). For TLS, set `DOMAIN` and `AUTO_HTTPS=on` so Caddy’s automatic HTTPS binds `:80`/`:443` and obtains a certificate. Do not use `--allow-untrusted`; clients install `melange.rsa.pub`.
+Local/dev is HTTP-only (`AUTO_HTTPS=off`). For TLS, set `DOMAIN`, `AUTO_HTTPS=on`, and `CLOUDFLARE_API_TOKEN` so Caddy obtains a certificate with the **Cloudflare DNS-01** challenge (works when the zone is proxied and `:80` is not public). Without a token, automatic HTTPS falls back to HTTP-01. Do not use `--allow-untrusted`; clients install `melange.rsa.pub`.
 
 | Variable | Purpose |
 | --- | --- |
@@ -54,6 +54,8 @@ Local/dev is HTTP-only (`AUTO_HTTPS=off`). For TLS, set `DOMAIN` and `AUTO_HTTPS
 | `MELANGE_BIN` | `melange` binary used to rebuild the index (default `/usr/bin/melange` in the image) |
 | `DOMAIN` | Hostname for automatic HTTPS (empty for local HTTP) |
 | `AUTO_HTTPS` | `on` / `off`. Default `on` when `DOMAIN` is set, `off` otherwise. Compose sets `off`. `on` without `DOMAIN` stays off. |
+| `CLOUDFLARE_API_TOKEN` | Cloudflare API token with **Zone.Zone:Read** and **Zone.DNS:Edit** on the zone. Enables DNS-01. Never commit. |
+| `CF_API_TOKEN` | Alias for `CLOUDFLARE_API_TOKEN` (name used in the caddy-dns/cloudflare README) |
 
 No secrets belong in git. Keep this GitHub repository private. Never commit `secrets/melange.rsa`.
 
@@ -79,14 +81,23 @@ Mount the private key via compose (read-only volume). Do not invent a new keypai
 
 ## Caddy
 
-`apk-repo` imports [`github.com/caddyserver/caddy/v2`](https://github.com/caddyserver/caddy) and starts it from `main` with `caddy.Run`. A small `http.handlers.apk_repo` module serves the existing mux (GET `/os/**`, PUT/DELETE, auth, reindex). There is no separate `caddy`/`nginx` container.
+`apk-repo` imports [`github.com/caddyserver/caddy/v2`](https://github.com/caddyserver/caddy) and starts it from `main` with `caddy.Run`. A small `http.handlers.apk_repo` module serves the existing mux (GET `/os/**`, PUT/DELETE, auth, reindex). [`github.com/caddy-dns/cloudflare`](https://github.com/caddy-dns/cloudflare) is compiled in (`import _`) — the library equivalent of `xcaddy build --with github.com/caddy-dns/cloudflare`. There is no separate `caddy`/`nginx` container.
 
-| Mode | Env | Listen |
+| Mode | Env | Listen / challenge |
 | --- | --- | --- |
 | Local / compose | `AUTO_HTTPS=off` (default when `DOMAIN` is empty) | `:${PORT}` (8080) HTTP |
-| Production TLS | `DOMAIN=apk.example.com` `AUTO_HTTPS=on` | `:443` HTTPS + `:80` for ACME / redirect |
+| Production TLS + token | `DOMAIN=apk.example.com` `AUTO_HTTPS=on` `CLOUDFLARE_API_TOKEN=…` | `:443` HTTPS, **DNS-01** via Cloudflare |
+| Production TLS, no token | `DOMAIN` + `AUTO_HTTPS=on` only | `:443` HTTPS, HTTP-01 on `:80` |
 
-Certificates persist under `$DATA_DIR/caddy`. Publish `80` and `443` on the host when using TLS.
+When the token is set, the generated config is the JSON form of:
+
+```caddyfile
+tls {
+	dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+}
+```
+
+HTTP-01 and TLS-ALPN are disabled in that path so issuance works behind a Cloudflare proxy. Certificates persist under `$DATA_DIR/caddy`. Publish `443` (and `80` if you are not using DNS-01) on the host when using TLS. The token is an env/secret — never commit it.
 
 ## HTTP API
 

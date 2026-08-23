@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -94,6 +95,79 @@ func TestCaddyServesGET(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET pubkey through Caddy: %d", resp.StatusCode)
+	}
+}
+
+func TestCaddyConfigUsesCloudflareDNS(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CLOUDFLARE_API_TOKEN", "test-cloudflare-token")
+
+	cfg, err := buildCaddyConfig(caddyListenOpts{
+		Listen:          ":443",
+		Domain:          "apk.example.com",
+		AutoHTTPS:       true,
+		DataDir:         dir,
+		CloudflareToken: "test-cloudflare-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, ok := cfg.AppsRaw["tls"]
+	if !ok {
+		t.Fatal("HTTPS with token must include apps.tls")
+	}
+	body := string(raw)
+	for _, want := range []string{
+		`"name":"cloudflare"`,
+		`{env.CLOUDFLARE_API_TOKEN}`,
+		`"module":"acme"`,
+		"apk.example.com",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("tls app missing %q:\n%s", want, body)
+		}
+	}
+
+	httpOnly, err := buildCaddyConfig(caddyListenOpts{
+		Listen:    ":8080",
+		AutoHTTPS: false,
+		DataDir:   dir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := httpOnly.AppsRaw["tls"]; ok {
+		t.Fatal("HTTP-only local config must not add a tls app")
+	}
+
+	httpsNoToken, err := buildCaddyConfig(caddyListenOpts{
+		Listen:    ":443",
+		Domain:    "apk.example.com",
+		AutoHTTPS: true,
+		DataDir:   dir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := httpsNoToken.AppsRaw["tls"]; ok {
+		t.Fatal("HTTPS without Cloudflare token should use Caddy default HTTP-01, not a custom tls app")
+	}
+}
+
+func TestCloudflareTokenFromEnv(t *testing.T) {
+	t.Setenv("CLOUDFLARE_API_TOKEN", "")
+	t.Setenv("CF_API_TOKEN", "from-cf")
+	if got := cloudflareTokenFromEnv(); got != "from-cf" {
+		t.Fatalf("CF_API_TOKEN fallback: %q", got)
+	}
+	if os.Getenv("CLOUDFLARE_API_TOKEN") != "from-cf" {
+		t.Fatal("CF_API_TOKEN should be copied to CLOUDFLARE_API_TOKEN for the JSON placeholder")
+	}
+
+	t.Setenv("CLOUDFLARE_API_TOKEN", "preferred")
+	t.Setenv("CF_API_TOKEN", "ignored")
+	if got := cloudflareTokenFromEnv(); got != "preferred" {
+		t.Fatalf("CLOUDFLARE_API_TOKEN should win: %q", got)
 	}
 }
 

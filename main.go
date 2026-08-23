@@ -35,11 +35,13 @@ func main() {
 	}
 
 	listen := caddyListenAddr(port, domain, autoHTTPS)
+	cfToken := cloudflareTokenFromEnv()
 	if err := startCaddy(s, caddyListenOpts{
-		Listen:    listen,
-		Domain:    domain,
-		AutoHTTPS: autoHTTPS,
-		DataDir:   dataDir,
+		Listen:          listen,
+		Domain:          domain,
+		AutoHTTPS:       autoHTTPS,
+		DataDir:         dataDir,
+		CloudflareToken: cfToken,
 	}); err != nil {
 		log.Error("caddy failed to start", "err", err)
 		os.Exit(1)
@@ -50,6 +52,7 @@ func main() {
 		"addr", listen,
 		"domain", domain,
 		"auto_https", autoHTTPS,
+		"dns01_cloudflare", autoHTTPS && domain != "" && cfToken != "",
 		"data", dataDir,
 	)
 

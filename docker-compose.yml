@@ -12,6 +12,8 @@ services:
       MELANGE_BIN: /usr/bin/melange
       DOMAIN: ${DOMAIN:-}
       AUTO_HTTPS: ${AUTO_HTTPS:-off}
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
+      CF_API_TOKEN: ${CF_API_TOKEN:-}
     volumes:
       - apk-data:/data
       # Same RSA private key as North-Lab/builds (MELANGE_SIGNING_KEY / melange.rsa).

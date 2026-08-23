@@ -2,7 +2,10 @@ module github.com/North-Lab/apk-repo
 
 go 1.25.1
 
-require github.com/caddyserver/caddy/v2 v2.11.4
+require (
+	github.com/caddy-dns/cloudflare v0.2.4
+	github.com/caddyserver/caddy/v2 v2.11.4
+)
 
 require (
 	cel.dev/expr v0.25.1 // indirect
@@ -66,6 +69,7 @@ require (
 	github.com/jackc/puddle/v2 v2.2.2 // indirect
 	github.com/klauspost/compress v1.18.6 // indirect
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
+	github.com/libdns/cloudflare v0.2.2 // indirect
 	github.com/libdns/libdns v1.1.1 // indirect
 	github.com/manifoldco/promptui v0.9.0 // indirect
 	github.com/mattn/go-colorable v0.1.14 // indirect
