@@ -1,8 +1,10 @@
+# Tests run only on push. Same-repo PR branches still get CI because pushing
+# the branch fires this workflow. Do not add a pull_request trigger: that
+# would schedule untrusted fork PRs onto the self-hosted runners.
 name: test
 
 on:
   push:
-  pull_request:
 
 jobs:
   test:
