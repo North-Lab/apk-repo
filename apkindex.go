@@ -12,9 +12,28 @@ import (
 	"strings"
 )
 
+// Lab-key signer member names accepted inside a CI-signed APKINDEX.tar.gz.
+// Alpine used .SIGN.RSA.<pubkey>; current Wolfi/melange SDK (RSA256) writes
+// .SIGN.RSA256.melange.rsa or .SIGN.RSA256.melange.rsa.pub for the same
+// /secrets/melange.rsa key. Foreign keys are still rejected.
+var allowedIndexSigners = []string{
+	".SIGN.RSA.melange.rsa.pub",
+	".SIGN.RSA256.melange.rsa.pub",
+	".SIGN.RSA256.melange.rsa",
+}
+
 const indexSignName = ".SIGN.RSA.melange.rsa.pub"
 
 var errNotIndex = errors.New("not a signed APKINDEX.tar.gz")
+
+func allowedIndexSigner(name string) bool {
+	for _, s := range allowedIndexSigners {
+		if name == s {
+			return true
+		}
+	}
+	return false
+}
 
 type indexDropError struct {
 	Dropped []string
@@ -170,11 +189,11 @@ func validateUploadedIndex(data []byte) ([]string, error) {
 		return pkgs, nil
 	}
 	for _, s := range signers {
-		if s == indexSignName {
+		if allowedIndexSigner(s) {
 			return pkgs, nil
 		}
 	}
-	return nil, fmt.Errorf("%w: missing %s", errNotIndex, indexSignName)
+	return nil, fmt.Errorf("%w: missing lab-key signer (%s)", errNotIndex, strings.Join(allowedIndexSigners, ", "))
 }
 
 func droppedPackageIDs(existing, uploaded []string) []string {

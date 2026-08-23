@@ -158,7 +158,7 @@ Authenticated (`Authorization: Bearer $PUBLISH_TOKEN`):
 
 Writes reject path traversal, sidecar `.SIGN.*` names, and anything that is not a plausible APKv2 `*.apk` (concatenated gzip with `.PKGINFO`). Junk is **400** and is not stored.
 
-**PUT `APKINDEX.tar.gz`** must look like a signed index (`APKINDEX` member; `.SIGN.RSA.melange.rsa.pub` if a signature member is present). The new package set must be a **superset** of the existing catalog. A one-package index over a two-package catalog is **409** (JSON lists `dropped`). First upload (no existing index) is accepted.
+**PUT `APKINDEX.tar.gz`** must look like a signed index (`APKINDEX` member; lab-key signer `.SIGN.RSA.melange.rsa.pub`, `.SIGN.RSA256.melange.rsa.pub`, or `.SIGN.RSA256.melange.rsa` if a signature member is present). The new package set must be a **superset** of the existing catalog. A one-package index over a two-package catalog is **409** (JSON lists `dropped`). First upload (no existing index) is accepted.
 
 Same apk `name-version-epoch` filename + **different contents** is a hard **409** (JSON: filename, existing/uploaded sha256, hint to increment `package.epoch`). Identical apk bytes are 200. `publish.sh` prints the 409 body and exits; it does not retry.
 
