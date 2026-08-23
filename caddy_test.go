@@ -39,9 +39,9 @@ func TestCaddyServesGET(t *testing.T) {
 	base := "http://" + addr
 	waitReady(t, base+"/healthz")
 
-	put := func(name, body string) {
+	put := func(name string, body []byte) {
 		t.Helper()
-		req, err := http.NewRequest(http.MethodPut, base+"/os/x86_64/"+name, bytes.NewBufferString(body))
+		req, err := http.NewRequest(http.MethodPut, base+"/os/x86_64/"+name, bytes.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -56,8 +56,8 @@ func TestCaddyServesGET(t *testing.T) {
 			t.Fatalf("PUT %s: %d %s", name, resp.StatusCode, b)
 		}
 	}
-	put("one-1.0-r0.apk", "one")
-	put("two-1.0-r0.apk", "two")
+	put("one-1.0-r0.apk", dummyAPK("one", "1.0-r0"))
+	put("two-1.0-r0.apk", dummyAPK("two", "1.0-r0"))
 
 	resp, err := http.Get(base + "/os/x86_64/APKINDEX.tar.gz")
 	if err != nil {
@@ -81,8 +81,9 @@ func TestCaddyServesGET(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK || string(body) != "one" {
-		t.Fatalf("GET apk: %d %q", resp.StatusCode, body)
+	wantAPK := dummyAPK("one", "1.0-r0")
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, wantAPK) {
+		t.Fatalf("GET apk: %d len=%d", resp.StatusCode, len(body))
 	}
 	if resp.Header.Get("Cache-Control") != "public, max-age=31536000, immutable" {
 		t.Fatalf("apk cache-control %q", resp.Header.Get("Cache-Control"))

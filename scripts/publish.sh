@@ -48,14 +48,29 @@ is_arch_name() {
 upload_file() {
   local arch="$1"
   local file="$2"
-  local name
+  local name code body
   name="$(basename "$file")"
   echo "PUT ${REPO_URL}/os/${arch}/${name}"
-  curl -fsS -X PUT \
+  body="$(mktemp)"
+  code="$(curl -sS -o "$body" -w "%{http_code}" -X PUT \
     -H "Authorization: Bearer ${PUBLISH_TOKEN}" \
     -H "Content-Type: application/octet-stream" \
     --data-binary "@${file}" \
-    "${REPO_URL}/os/${arch}/${name}"
+    "${REPO_URL}/os/${arch}/${name}")" || true
+  if [[ "$code" == "409" ]]; then
+    echo "publish.sh: 409 conflict for ${name} — bump package.epoch and rebuild; do not retry these bytes" >&2
+    cat "$body" >&2
+    rm -f "$body"
+    exit 1
+  fi
+  if [[ "$code" != "200" && "$code" != "201" ]]; then
+    echo "publish.sh: PUT ${name} failed HTTP ${code}" >&2
+    cat "$body" >&2
+    rm -f "$body"
+    exit 1
+  fi
+  cat "$body"
+  rm -f "$body"
 }
 
 upload_arch_dir() {

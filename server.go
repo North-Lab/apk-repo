@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,15 @@ var (
 	errIndexOwned    = errors.New("the server owns APKINDEX.tar.gz; upload .apk files only")
 	errIndexOwnedDel = errors.New("the server owns APKINDEX.tar.gz; delete .apk files only")
 )
+
+type apkConflict struct {
+	Filename string
+	Existing []byte
+	Uploaded []byte
+}
+
+func (e *apkConflict) Error() string { return errConflict.Error() }
+func (e *apkConflict) Unwrap() error { return errConflict }
 
 type storeOutcome int
 
@@ -306,6 +316,10 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request) {
 	}
 	// Reindex even on identical bytes so a previous failed rebuild can heal.
 	if err := s.reindex(arch); err != nil {
+		if outcome == storedCreated {
+			// New file must not stay on disk if it cannot be indexed.
+			_ = os.Remove(dest)
+		}
 		s.writeError(w, err)
 		return
 	}
@@ -438,41 +452,33 @@ func (s *Server) writeFile(dest string, body io.Reader, immutable bool) (storeOu
 		return 0, err
 	}
 	limited := http.MaxBytesReader(nil, io.NopCloser(body), s.maxUpload)
-	tmp, err := os.CreateTemp(filepath.Dir(dest), ".tmp-*")
+	data, err := io.ReadAll(limited)
 	if err != nil {
 		return 0, err
 	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			os.Remove(tmpName)
+	if isAPK(filepath.Base(dest)) {
+		if err := plausibleAPK(data); err != nil {
+			return 0, err
 		}
-	}()
-	sum := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(tmp, sum), limited); err != nil {
-		tmp.Close()
-		return 0, err
 	}
-	if err := tmp.Close(); err != nil {
-		return 0, err
-	}
-	newSum := sum.Sum(nil)
+	newSum := sha256.Sum256(data)
 	if immutable && fileExists(dest) {
 		oldSum, err := hashFile(dest)
 		if err != nil {
 			return 0, err
 		}
-		if bytes.Equal(oldSum, newSum) {
-			cleanup = true
+		if bytes.Equal(oldSum, newSum[:]) {
 			return storedUnchanged, nil
 		}
-		return 0, errConflict
+		return 0, &apkConflict{
+			Filename: filepath.Base(dest),
+			Existing: oldSum,
+			Uploaded: newSum[:],
+		}
 	}
-	if err := os.Rename(tmpName, dest); err != nil {
+	if err := writeAtomic(dest, data); err != nil {
 		return 0, err
 	}
-	cleanup = false
 	return storedCreated, nil
 }
 
@@ -518,6 +524,32 @@ func (s *Server) listArches() ([]string, error) {
 	return out, nil
 }
 
+func (s *Server) writeConflict(w http.ResponseWriter, err error) {
+	var c *apkConflict
+	filename := ""
+	var existing, uploaded []byte
+	if errors.As(err, &c) {
+		filename = c.Filename
+		existing = c.Existing
+		uploaded = c.Uploaded
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusConflict)
+	_ = json.NewEncoder(w).Encode(struct {
+		Error          string `json:"error"`
+		Filename       string `json:"filename"`
+		ExistingSHA256 string `json:"existing_sha256"`
+		UploadedSHA256 string `json:"uploaded_sha256"`
+		Hint           string `json:"hint"`
+	}{
+		Error:          errConflict.Error(),
+		Filename:       filename,
+		ExistingSHA256: hex.EncodeToString(existing),
+		UploadedSHA256: hex.EncodeToString(uploaded),
+		Hint:           epochHint(filename),
+	})
+}
+
 func (s *Server) writeError(w http.ResponseWriter, err error) {
 	switch {
 	case err == nil:
@@ -526,8 +558,10 @@ func (s *Server) writeError(w http.ResponseWriter, err error) {
 		http.Error(w, "payload too large\n", http.StatusRequestEntityTooLarge)
 	case os.IsNotExist(err):
 		http.NotFound(w, nil)
+	case errors.Is(err, errNotAPK):
+		http.Error(w, err.Error()+"\n", http.StatusBadRequest)
 	case errors.Is(err, errConflict):
-		http.Error(w, "apk already exists with different contents; bump epoch to replace\n", http.StatusConflict)
+		s.writeConflict(w, err)
 	case errors.Is(err, errNoSigningKey):
 		http.Error(w, err.Error()+"\n", http.StatusServiceUnavailable)
 	case errors.Is(err, errIndexOwned), errors.Is(err, errIndexOwnedDel):

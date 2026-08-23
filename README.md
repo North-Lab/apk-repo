@@ -9,7 +9,7 @@ Operational model follows [Creating an Alpine Linux Repository](https://www.eria
 - No Alpine version channels (`/v3.6/main/…`). Wolfi-flat: `/os/$arch/`.
 - The server runs `melange index` (same tool as builds). CI does not run `melange index` for the remote repo. Local image builds can still index `./packages` for apko.
 - Package identity is melange's `$name-$version-r$epoch.apk`, not `$ver~$arch`.
-- Same filename + different bytes is forbidden (409). Replace by bumping epoch. Keep old files.
+- Same filename + different bytes is a hard **409**. Do not overwrite. Increment melange `package.epoch` and publish `$name-$version-r$newEpoch.apk`. Keep the old file.
 
 Wolfi and Alpine share **APKv2** (same `.apk` / `APKINDEX.tar.gz` format) but they are **not ABI-compatible worlds**. Do not mix this repo with Alpine `main`. Consumers keep `https://packages.wolfi.dev/os` for Wolfi deps and add this repo for North-Lab custom packages.
 
@@ -117,7 +117,11 @@ Authenticated (`Authorization: Bearer $PUBLISH_TOKEN`):
 - `DELETE /os/<arch>/<name>.apk` — remove an apk, then rebuild
 - `POST /publish` — tar, tar.gz, or zip of `packages/<arch>/*.apk` (or `<arch>/`, or files at the archive root with `?arch=x86_64`). `APKINDEX.tar.gz` members are ignored
 
-Writes reject path traversal, sidecar `.SIGN.*` names, and anything that is not `*.apk`. **PUT of `APKINDEX.tar.gz` is rejected** (400) with an error that the server owns the index. Putting an existing `.apk` name with **different bytes** returns **409**; identical bytes are idempotent (200) and still trigger a rebuild.
+Writes reject path traversal, sidecar `.SIGN.*` names, and anything that is not a plausible APKv2 `*.apk` (concatenated gzip with `.PKGINFO`). Junk is **400** and is not stored. **PUT of `APKINDEX.tar.gz` is rejected** (400) with an error that the server owns the index.
+
+Same `name-version-epoch` filename + **different contents** is a hard **409** (JSON: filename, existing/uploaded sha256, hint to increment `package.epoch`). That is how CI learns a toolchain/dep rebuild needs a new epoch. Identical bytes are idempotent (200) and still trigger a rebuild. `publish.sh` prints the 409 body and exits; it does not retry.
+
+A new apk is written, then the index is rebuilt to a temp file and renamed only on success. If validate or reindex fails for a **new** file, that apk is deleted and the previous `APKINDEX.tar.gz` is left untouched so one poison package cannot 500 every later publish on that arch.
 
 PUT/DELETE without a configured `SIGNING_KEY` return **503**. GET is unaffected.
 
