@@ -48,6 +48,21 @@ func isSignSidecar(name string) bool {
 	return strings.HasPrefix(path.Base(name), ".SIGN.")
 }
 
+// objectKey is the Store key os/<arch>/<name> (or error if unsafe).
+func objectKey(arch, name string) (string, error) {
+	if !allowedArch(arch) {
+		return "", fmt.Errorf("invalid architecture %q", arch)
+	}
+	if !allowedFilename(name) {
+		return "", fmt.Errorf("invalid filename %q", name)
+	}
+	return "os/" + arch + "/" + name, nil
+}
+
+func pubKeyKey() string {
+	return "os/" + pubKeyName
+}
+
 // resolveOSPath maps arch + filename onto dataDir/os/<arch>/<name>.
 func resolveOSPath(dataDir, arch, name string) (string, error) {
 	if !allowedArch(arch) {
@@ -97,13 +112,13 @@ func archiveDest(dataDir, name, defaultArch string) (dest string, ok bool, err e
 		if len(parts) != 3 {
 			return "", false, fmt.Errorf("nested path not allowed: %s", name)
 		}
-		dest, err = resolveOSPath(dataDir, parts[1], parts[2])
+		dest, err = objectKey(parts[1], parts[2])
 		return dest, err == nil, err
 	case len(parts) == 2 && allowedArch(parts[0]) && allowedFilename(parts[1]):
-		dest, err = resolveOSPath(dataDir, parts[0], parts[1])
+		dest, err = objectKey(parts[0], parts[1])
 		return dest, err == nil, err
 	case len(parts) == 1 && defaultArch != "" && allowedFilename(parts[0]):
-		dest, err = resolveOSPath(dataDir, defaultArch, parts[0])
+		dest, err = objectKey(defaultArch, parts[0])
 		return dest, err == nil, err
 	default:
 		if allowedFilename(base) {

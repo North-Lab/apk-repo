@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-// Indexer rebuilds os/<arch>/APKINDEX.tar.gz from every .apk currently on disk.
+// Indexer rebuilds APKINDEX.tar.gz from every .apk in a local scratch directory.
 type Indexer interface {
 	Rebuild(arch, archDir, signingKey, dest string) error
 }

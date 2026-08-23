@@ -2,7 +2,7 @@
 
 Self-hosted Wolfi-style APK repository for [North-Lab/builds](https://github.com/North-Lab/builds) custom packages.
 
-CI signs each `.apk`. This server is the source of truth for the **published** `APKINDEX.tar.gz`: after every successful `.apk` PUT or DELETE it rebuilds a full signed index from every `os/<arch>/*.apk` currently on disk. Do not upload `APKINDEX.tar.gz` from CI — a per-job index would wipe every other package from that arch.
+CI signs each `.apk`. This server is the source of truth for the **published** `APKINDEX.tar.gz`: after every successful `.apk` PUT or DELETE it rebuilds a full signed index from every `os/<arch>/*.apk` currently in the Store. Do not upload `APKINDEX.tar.gz` from CI — a per-job index would wipe every other package from that arch.
 
 Operational model follows [Creating an Alpine Linux Repository](https://www.erianna.com/creating-a-alpine-linux-repository/) (arch directory + signed `APKINDEX.tar.gz` next to the `.apk` files, public key in the webroot, client repo line is the **base URL without arch**). Adapted for Wolfi/melange:
 
@@ -40,7 +40,15 @@ mkdir -p secrets
 docker compose up --build
 ```
 
-That serves an empty repo on `http://127.0.0.1:8080` through **in-process Caddy** (one binary, one image — not a sidecar). Persist packages in the `apk-data` volume.
+That serves an empty repo on `http://127.0.0.1:8080` through **in-process Caddy** (one binary). GET/PUT/DELETE `/os` go through the app Store — Caddy does not `file_server` `DATA_DIR`.
+
+Compose’s default backend is **MinIO** (`STORE=s3`, path-style). To keep packages on the local volume instead:
+
+```bash
+STORE=fs docker compose up --build --scale minio=0 --scale minio-init=0
+```
+
+To point at an existing MinIO/Garage/R2/Ceph/AWS bucket, set `S3_ENDPOINT` (empty = AWS), `S3_BUCKET`, `S3_PATH_STYLE`, and credentials. **Single-writer:** the in-process per-arch lock is not shared across replicas — do not run two apk-repo instances against one bucket yet.
 
 Local/dev is HTTP-only (`AUTO_HTTPS=off`). For TLS, set `DOMAIN`, `AUTO_HTTPS=on`, and `CLOUDFLARE_API_TOKEN` so Caddy obtains a certificate with the **Cloudflare DNS-01** challenge (works when the zone is proxied and `:80` is not public). Without a token, automatic HTTPS falls back to HTTP-01. Do not use `--allow-untrusted`; clients install `melange.rsa.pub`.
 
@@ -48,7 +56,14 @@ Local/dev is HTTP-only (`AUTO_HTTPS=off`). For TLS, set `DOMAIN`, `AUTO_HTTPS=on
 | --- | --- |
 | `PORT` | Host port (default `8080`) |
 | `PUBLISH_TOKEN` | Bearer token for writes. Empty token → all writes 401 |
-| `DATA_DIR` | On-disk tree (default `/data` in the container) |
+| `DATA_DIR` | Local scratch / Caddy state (default `/data`). Package objects live in Store |
+| `STORE` | `s3` (default when `S3_BUCKET` is set) or `fs`. Tests and compose-without-MinIO use `fs` |
+| `S3_BUCKET` | Bucket name. Required for `STORE=s3` |
+| `S3_PREFIX` | Optional key prefix inside the bucket |
+| `S3_ENDPOINT` | S3 API URL (empty = AWS). MinIO/Garage/R2/Ceph set this |
+| `S3_REGION` | Region (default `us-east-1`) |
+| `S3_PATH_STYLE` | `true` for MinIO and most self-hosted S3 |
+| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | Credentials (or the default AWS chain). Never commit |
 | `SIGNING_KEY` | Path to the builds RSA private key (PKCS#1 PEM). Required for PUT/DELETE. Empty or missing → **503** on writes; GET still works |
 | `SIGNING_KEY_FILE` | Host path compose bind-mounts at `/secrets/melange.rsa` (default `./secrets/melange.rsa`) |
 | `MELANGE_BIN` | `melange` binary used to rebuild the index (default `/usr/bin/melange` in the image) |
@@ -65,7 +80,7 @@ Create `secrets/melange.rsa` **before** `docker compose up`. Compose bind-mounts
 
 [`keys/melange.rsa.pub`](keys/melange.rsa.pub) is the **existing** public key from builds. The matching private key is the builds Actions secret `MELANGE_SIGNING_KEY` (filename `melange.rsa`).
 
-On first start the server copies the public key to `$DATA_DIR/os/melange.rsa.pub` if missing. Operators can also drop the same file there by hand:
+On first start the server Puts the bundled public key to `os/melange.rsa.pub` in the Store if missing. With `STORE=fs` that is `$DATA_DIR/os/melange.rsa.pub`. Operators can also put the same object by hand.
 
 ```bash
 # builds is private — use gh if raw.githubusercontent.com 404s
@@ -121,21 +136,23 @@ Writes reject path traversal, sidecar `.SIGN.*` names, and anything that is not 
 
 Same `name-version-epoch` filename + **different contents** is a hard **409** (JSON: filename, existing/uploaded sha256, hint to increment `package.epoch`). That is how CI learns a toolchain/dep rebuild needs a new epoch. Identical bytes are idempotent (200) and still trigger a rebuild. `publish.sh` prints the 409 body and exits; it does not retry.
 
-A new apk is written, then the index is rebuilt to a temp file and renamed only on success. If validate or reindex fails for a **new** file, that apk is deleted and the previous `APKINDEX.tar.gz` is left untouched so one poison package cannot 500 every later publish on that arch.
+A new apk is written through Store, then the index is rebuilt and Put only on success. If validate or reindex fails for a **new** file, that object is deleted and the previous `APKINDEX.tar.gz` is left untouched so one poison package cannot 500 every later publish on that arch.
 
-PUT/DELETE without a configured `SIGNING_KEY` return **503**. GET is unaffected.
+PUT/DELETE without a configured `SIGNING_KEY` return **503**. GET is unaffected. `SIGNING_KEY` stays on a local secret mount — it is never stored in S3.
 
-Concurrent publishes of the same arch take a per-arch mutex around write + `melange index` so two jobs cannot race the glob and leave a partial index.
+Concurrent publishes of the same arch take a per-arch mutex around write + `melange index`. That lock is in-process only: **do not run two replicas against one bucket**.
 
 ## How the index is rebuilt
 
-After a successful apk write or delete:
+`melange index` still needs a local directory of `.apk` files. Under the per-arch lock the server:
 
-```bash
-melange index -o APKINDEX.tar.gz -a <arch> --signing-key $SIGNING_KEY *.apk
-```
+1. Lists `os/<arch>/` from Store
+2. Downloads each `*.apk` into a scratch directory (not the serving path / `DATA_DIR` tree)
+3. Runs `melange index -o APKINDEX.tar.gz -a <arch> --signing-key $SIGNING_KEY *.apk`
+4. Puts `os/<arch>/APKINDEX.tar.gz` (S3 `Cache-Control: no-store`; `.apk` objects are immutable)
+5. Removes the scratch directory
 
-That is every `.apk` in `os/<arch>/`, then an atomic replace of `os/<arch>/APKINDEX.tar.gz`. The image copies `melange` from `cgr.dev/chainguard/melange`. `scripts/reindex.sh` documents the same command for operators.
+The image copies `melange` from `cgr.dev/chainguard/melange`. `scripts/reindex.sh` documents the same command for operators who keep a local tree.
 
 Alpine `apk index` + `abuild-sign` would also produce a valid APKv2 index; this repo prefers `melange` to match North-Lab/builds.
 

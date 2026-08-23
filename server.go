@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -13,6 +14,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -53,6 +55,8 @@ type Config struct {
 	SigningKey string // path to PKCS#1 or PKCS#8 RSA PEM (same as North-Lab/builds)
 	MelangeBin string
 	Indexer    Indexer
+	Store      Store
+	StoreKind  string
 	MaxUpload  int64
 	Logger     *slog.Logger
 }
@@ -64,6 +68,8 @@ type Server struct {
 	bundledKey string
 	signingKey string
 	indexer    Indexer
+	store      Store
+	storeKind  string
 	archLocks  sync.Map // arch -> *sync.Mutex
 	maxUpload  int64
 	log        *slog.Logger
@@ -79,8 +85,24 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	if err := os.MkdirAll(filepath.Join(cfg.DataDir, "os"), 0o755); err != nil {
-		return nil, fmt.Errorf("create data dir: %w", err)
+	st := cfg.Store
+	kind := cfg.StoreKind
+	if st == nil {
+		fs, err := NewFSStore(cfg.DataDir)
+		if err != nil {
+			return nil, err
+		}
+		st = fs
+	}
+	if kind == "" {
+		switch st.(type) {
+		case *FSStore:
+			kind = "fs"
+		case *MemStore:
+			kind = "mem"
+		default:
+			kind = "s3"
+		}
 	}
 	idx := cfg.Indexer
 	if idx == nil {
@@ -91,6 +113,8 @@ func NewServer(cfg Config) (*Server, error) {
 		bundledKey: cfg.BundledKey,
 		signingKey: strings.TrimSpace(cfg.SigningKey),
 		indexer:    idx,
+		store:      st,
+		storeKind:  kind,
 		maxUpload:  cfg.MaxUpload,
 		log:        cfg.Logger,
 	}
@@ -106,17 +130,13 @@ func NewServer(cfg Config) (*Server, error) {
 	return s, nil
 }
 
-func (s *Server) publicKeyPath() string {
-	return filepath.Join(s.dataDir, "os", pubKeyName)
-}
-
 func (s *Server) seedPublicKey() error {
-	dest := s.publicKeyPath()
-	if _, err := os.Stat(dest); err == nil {
+	ctx := context.Background()
+	if _, err := s.store.Head(ctx, pubKeyKey()); err == nil {
 		return nil
 	}
 	if s.bundledKey == "" {
-		s.log.Warn("no public key in data dir and no BUNDLED_KEY; GET /os/melange.rsa.pub will 404 until one is dropped in")
+		s.log.Warn("no public key in store and no BUNDLED_KEY; GET /os/melange.rsa.pub will 404 until one is published")
 		return nil
 	}
 	in, err := os.Open(s.bundledKey)
@@ -128,28 +148,17 @@ func (s *Server) seedPublicKey() error {
 		return err
 	}
 	defer in.Close()
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(dest), ".pubkey-*")
+	data, err := io.ReadAll(in)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	if _, err := io.Copy(tmp, in); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
+	if err := s.store.Put(ctx, pubKeyKey(), bytes.NewReader(data), int64(len(data)), PutOpts{
+		ContentType:  contentType(pubKeyName),
+		CacheControl: cacheControl(pubKeyName),
+	}); err != nil {
 		return err
 	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, dest); err != nil {
-		os.Remove(tmpName)
-		return err
-	}
-	s.log.Info("seeded public key", "dest", dest, "from", s.bundledKey)
+	s.log.Info("seeded public key", "key", pubKeyKey(), "from", s.bundledKey)
 	return nil
 }
 
@@ -197,17 +206,19 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	arches, _ := s.listArches()
-	hasKey := fileExists(s.publicKeyPath())
+	_, keyErr := s.store.Head(context.Background(), pubKeyKey())
+	hasKey := keyErr == nil
 	var b strings.Builder
 	b.WriteString("<!doctype html><meta charset=utf-8><title>North-Lab APK repo</title>")
 	b.WriteString("<h1>North-Lab APK repository</h1>")
-	b.WriteString("<p>HTTP store for Wolfi-style packages signed by North-Lab/builds. Traffic is served by in-process Caddy (one binary). After each successful <code>.apk</code> PUT or DELETE the server rebuilds a full signed <code>APKINDEX.tar.gz</code> from every package on disk for that arch. Do not upload an index from CI.</p>")
+	b.WriteString("<p>HTTP store for Wolfi-style packages signed by North-Lab/builds. Traffic is served by in-process Caddy (one binary) through the Store backend. After each successful <code>.apk</code> PUT or DELETE the server rebuilds a full signed <code>APKINDEX.tar.gz</code> from every package for that arch. Do not upload an index from CI.</p>")
 	b.WriteString("<ul>")
 	b.WriteString("<li>Public GET <code>/os/&lt;arch&gt;/…</code> and <code>/os/melange.rsa.pub</code></li>")
 	b.WriteString("<li>Authenticated PUT/DELETE of <code>.apk</code> files (Bearer <code>PUBLISH_TOKEN</code>)</li>")
 	b.WriteString("<li>Optional <code>POST /publish</code> of a packages/ archive (<code>.apk</code> only)</li>")
 	b.WriteString("</ul>")
 	fmt.Fprintf(&b, "<p>Public key present: <strong>%t</strong></p>", hasKey)
+	fmt.Fprintf(&b, "<p>Store: <strong>%s</strong> (single-writer; do not run two replicas against one bucket)</p>", html.EscapeString(s.storeKind))
 	fmt.Fprintf(&b, "<p>Signing key configured: <strong>%t</strong></p>", s.signingKeyReady())
 	b.WriteString("<p>Architectures:</p><ul>")
 	if len(arches) == 0 {
@@ -226,17 +237,17 @@ func (s *Server) redirectPublicKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePublicKey(w http.ResponseWriter, r *http.Request) {
-	s.serveFile(w, r, s.publicKeyPath(), "application/x-pem-file", cacheControl(pubKeyName))
+	s.serveObject(w, r, pubKeyKey(), "application/x-pem-file", cacheControl(pubKeyName))
 }
 
-func (s *Server) handleOSIndex(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleOSIndex(w http.ResponseWriter, r *http.Request) {
 	arches, err := s.listArches()
 	if err != nil {
 		http.Error(w, "internal error\n", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	if fileExists(s.publicKeyPath()) {
+	if _, err := s.store.Head(r.Context(), pubKeyKey()); err == nil {
 		_, _ = fmt.Fprintf(w, "%s\n", pubKeyName)
 	}
 	if len(arches) == 0 {
@@ -254,38 +265,29 @@ func (s *Server) handleArchIndex(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid architecture\n", http.StatusBadRequest)
 		return
 	}
-	dir := filepath.Join(s.dataDir, "os", arch)
-	entries, err := os.ReadDir(dir)
+	objs, err := s.store.List(r.Context(), "os/"+arch+"/")
 	if err != nil {
-		if os.IsNotExist(err) {
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			_, _ = io.WriteString(w, "# empty architecture\n")
-			return
-		}
 		http.Error(w, "internal error\n", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		_, _ = fmt.Fprintf(w, "%s\t%d\n", e.Name(), info.Size())
+	if len(objs) == 0 {
+		_, _ = io.WriteString(w, "# empty architecture\n")
+		return
+	}
+	for _, o := range objs {
+		_, _ = fmt.Fprintf(w, "%s\t%d\n", path.Base(o.Key), o.Size)
 	}
 }
 
 func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request) {
-	dest, err := resolveOSPath(s.dataDir, r.PathValue("arch"), r.PathValue("name"))
+	key, err := objectKey(r.PathValue("arch"), r.PathValue("name"))
 	if err != nil {
 		http.Error(w, err.Error()+"\n", http.StatusBadRequest)
 		return
 	}
 	name := r.PathValue("name")
-	s.serveFile(w, r, dest, contentType(name), cacheControl(name))
+	s.serveObject(w, r, key, contentType(name), cacheControl(name))
 }
 
 func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request) {
@@ -300,7 +302,7 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request) {
 	if !s.requireSigningKey(w) {
 		return
 	}
-	dest, err := resolveOSPath(s.dataDir, r.PathValue("arch"), name)
+	key, err := objectKey(r.PathValue("arch"), name)
 	if err != nil {
 		http.Error(w, err.Error()+"\n", http.StatusBadRequest)
 		return
@@ -309,21 +311,20 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request) {
 	unlock := s.lockArch(arch)
 	defer unlock()
 
-	outcome, err := s.writeFile(dest, r.Body, isAPK(name))
+	outcome, err := s.writeObject(r.Context(), key, r.Body, isAPK(name))
 	if err != nil {
 		s.writeError(w, err)
 		return
 	}
 	// Reindex even on identical bytes so a previous failed rebuild can heal.
-	if err := s.reindex(arch); err != nil {
+	if err := s.reindex(r.Context(), arch); err != nil {
 		if outcome == storedCreated {
-			// New file must not stay on disk if it cannot be indexed.
-			_ = os.Remove(dest)
+			_ = s.store.Delete(r.Context(), key)
 		}
 		s.writeError(w, err)
 		return
 	}
-	s.log.Info("stored", "path", dest, "unchanged", outcome == storedUnchanged)
+	s.log.Info("stored", "key", key, "unchanged", outcome == storedUnchanged)
 	if outcome == storedUnchanged {
 		w.WriteHeader(http.StatusOK)
 		return
@@ -343,7 +344,7 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request) {
 	if !s.requireSigningKey(w) {
 		return
 	}
-	dest, err := resolveOSPath(s.dataDir, r.PathValue("arch"), name)
+	key, err := objectKey(r.PathValue("arch"), name)
 	if err != nil {
 		http.Error(w, err.Error()+"\n", http.StatusBadRequest)
 		return
@@ -352,19 +353,23 @@ func (s *Server) handleDeleteObject(w http.ResponseWriter, r *http.Request) {
 	unlock := s.lockArch(arch)
 	defer unlock()
 
-	if err := os.Remove(dest); err != nil {
-		if os.IsNotExist(err) {
+	if _, err := s.store.Head(r.Context(), key); err != nil {
+		if errors.Is(err, errNotFound) {
 			http.NotFound(w, r)
 			return
 		}
 		http.Error(w, "internal error\n", http.StatusInternalServerError)
 		return
 	}
-	if err := s.reindex(arch); err != nil {
+	if err := s.store.Delete(r.Context(), key); err != nil {
+		http.Error(w, "internal error\n", http.StatusInternalServerError)
+		return
+	}
+	if err := s.reindex(r.Context(), arch); err != nil {
 		s.writeError(w, err)
 		return
 	}
-	s.log.Info("deleted", "path", dest)
+	s.log.Info("deleted", "key", key)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -388,7 +393,7 @@ func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, a := range uniqueArches(uploaded) {
 		unlock := s.lockArch(a)
-		err := s.reindex(a)
+		err := s.reindex(r.Context(), a)
 		unlock()
 		if err != nil {
 			s.writeError(w, err)
@@ -419,13 +424,59 @@ func (s *Server) requireSigningKey(w http.ResponseWriter) bool {
 	return false
 }
 
-func (s *Server) reindex(arch string) error {
+func (s *Server) reindex(ctx context.Context, arch string) error {
 	if !s.signingKeyReady() {
 		return errNoSigningKey
 	}
-	dir := filepath.Join(s.dataDir, "os", arch)
-	dest := filepath.Join(dir, "APKINDEX.tar.gz")
-	return s.indexer.Rebuild(arch, dir, s.signingKey, dest)
+	prefix := "os/" + arch + "/"
+	objs, err := s.store.List(ctx, prefix)
+	if err != nil {
+		return err
+	}
+	scratch, err := os.MkdirTemp("", "apk-reindex-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(scratch)
+
+	var apks []string
+	for _, o := range objs {
+		name := path.Base(o.Key)
+		if !isAPK(name) {
+			continue
+		}
+		rc, _, err := s.store.Get(ctx, o.Key)
+		if err != nil {
+			return err
+		}
+		data, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(scratch, name), data, 0o644); err != nil {
+			return err
+		}
+		apks = append(apks, name)
+	}
+
+	indexKey := prefix + "APKINDEX.tar.gz"
+	dest := filepath.Join(scratch, "APKINDEX.tar.gz")
+	if len(apks) == 0 {
+		_ = s.store.Delete(ctx, indexKey)
+		return nil
+	}
+	if err := s.indexer.Rebuild(arch, scratch, s.signingKey, dest); err != nil {
+		return err
+	}
+	idx, err := os.ReadFile(dest)
+	if err != nil {
+		return err
+	}
+	return s.store.Put(ctx, indexKey, bytes.NewReader(idx), int64(len(idx)), PutOpts{
+		ContentType:  contentType("APKINDEX.tar.gz"),
+		CacheControl: cacheControl("APKINDEX.tar.gz"),
+	})
 }
 
 func uniqueArches(uploaded []string) []string {
@@ -447,56 +498,84 @@ func uniqueArches(uploaded []string) []string {
 	return out
 }
 
-func (s *Server) writeFile(dest string, body io.Reader, immutable bool) (storeOutcome, error) {
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return 0, err
-	}
+func (s *Server) writeObject(ctx context.Context, key string, body io.Reader, immutable bool) (storeOutcome, error) {
 	limited := http.MaxBytesReader(nil, io.NopCloser(body), s.maxUpload)
 	data, err := io.ReadAll(limited)
 	if err != nil {
 		return 0, err
 	}
-	if isAPK(filepath.Base(dest)) {
+	name := path.Base(key)
+	if isAPK(name) {
 		if err := plausibleAPK(data); err != nil {
 			return 0, err
 		}
 	}
 	newSum := sha256.Sum256(data)
-	if immutable && fileExists(dest) {
-		oldSum, err := hashFile(dest)
-		if err != nil {
+	newHex := hex.EncodeToString(newSum[:])
+	if immutable {
+		info, err := s.store.Head(ctx, key)
+		if err == nil {
+			oldSum, err := s.existingSHA(ctx, key, info)
+			if err != nil {
+				return 0, err
+			}
+			if bytes.Equal(oldSum, newSum[:]) {
+				return storedUnchanged, nil
+			}
+			return 0, &apkConflict{
+				Filename: name,
+				Existing: oldSum,
+				Uploaded: newSum[:],
+			}
+		}
+		if !errors.Is(err, errNotFound) {
 			return 0, err
 		}
-		if bytes.Equal(oldSum, newSum[:]) {
-			return storedUnchanged, nil
-		}
-		return 0, &apkConflict{
-			Filename: filepath.Base(dest),
-			Existing: oldSum,
-			Uploaded: newSum[:],
-		}
 	}
-	if err := writeAtomic(dest, data); err != nil {
+	if err := s.store.Put(ctx, key, bytes.NewReader(data), int64(len(data)), PutOpts{
+		ContentType:  contentType(name),
+		CacheControl: cacheControl(name),
+		SHA256:       newHex,
+	}); err != nil {
 		return 0, err
 	}
 	return storedCreated, nil
 }
 
-func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, path, ctype, cache string) {
-	f, err := os.Open(path)
+func (s *Server) existingSHA(ctx context.Context, key string, info ObjectInfo) ([]byte, error) {
+	if info.SHA256 != "" {
+		if b, err := hex.DecodeString(info.SHA256); err == nil && len(b) == sha256.Size {
+			return b, nil
+		}
+	}
+	rc, _, err := s.store.Get(ctx, key)
 	if err != nil {
-		if os.IsNotExist(err) {
+		return nil, err
+	}
+	defer rc.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, rc); err != nil {
+		return nil, err
+	}
+	return h.Sum(nil), nil
+}
+
+func (s *Server) serveObject(w http.ResponseWriter, r *http.Request, key, ctype, cache string) {
+	rc, info, err := s.store.Get(r.Context(), key)
+	if err != nil {
+		if errors.Is(err, errNotFound) {
 			http.NotFound(w, r)
 			return
 		}
 		http.Error(w, "internal error\n", http.StatusInternalServerError)
 		return
 	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || info.IsDir() {
-		http.NotFound(w, r)
-		return
+	defer rc.Close()
+	if info.ContentType != "" {
+		ctype = info.ContentType
+	}
+	if info.CacheControl != "" {
+		cache = info.CacheControl
 	}
 	if ctype != "" {
 		w.Header().Set("Content-Type", ctype)
@@ -504,22 +583,29 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, path, ctype, 
 	if cache != "" {
 		w.Header().Set("Cache-Control", cache)
 	}
-	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+	if info.Size > 0 {
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", info.Size))
+	}
+	_, _ = io.Copy(w, rc)
 }
 
 func (s *Server) listArches() ([]string, error) {
-	entries, err := os.ReadDir(filepath.Join(s.dataDir, "os"))
+	objs, err := s.store.List(context.Background(), "os/")
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
 		return nil, err
 	}
+	seen := make(map[string]struct{})
 	var out []string
-	for _, e := range entries {
-		if e.IsDir() && allowedArch(e.Name()) {
-			out = append(out, e.Name())
+	for _, o := range objs {
+		parts := strings.Split(o.Key, "/")
+		if len(parts) < 3 || parts[0] != "os" || !allowedArch(parts[1]) {
+			continue
 		}
+		if _, ok := seen[parts[1]]; ok {
+			continue
+		}
+		seen[parts[1]] = struct{}{}
+		out = append(out, parts[1])
 	}
 	return out, nil
 }
@@ -556,7 +642,7 @@ func (s *Server) writeError(w http.ResponseWriter, err error) {
 		return
 	case isMaxBytes(err):
 		http.Error(w, "payload too large\n", http.StatusRequestEntityTooLarge)
-	case os.IsNotExist(err):
+	case os.IsNotExist(err), errors.Is(err, errNotFound):
 		http.NotFound(w, nil)
 	case errors.Is(err, errNotAPK):
 		http.Error(w, err.Error()+"\n", http.StatusBadRequest)

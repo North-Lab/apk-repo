@@ -5,10 +5,11 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
-	"path/filepath"
+	"path"
 	"strings"
 )
 
@@ -98,10 +99,10 @@ func (s *Server) extractTar(payload []byte, gz bool, defaultArch string) ([]stri
 		if hdr.Size > s.maxUpload {
 			return nil, &http.MaxBytesError{Limit: s.maxUpload}
 		}
-		if _, err := s.writeFile(dest, io.LimitReader(tr, hdr.Size), isAPK(filepath.Base(dest))); err != nil {
+		if _, err := s.writeObject(context.Background(), dest, io.LimitReader(tr, hdr.Size), isAPK(path.Base(dest))); err != nil {
 			return nil, err
 		}
-		uploaded = append(uploaded, publicOSPath(s.dataDir, dest))
+		uploaded = append(uploaded, "/"+dest)
 	}
 	if len(uploaded) == 0 {
 		return nil, fmt.Errorf("invalid archive: no allowed package files found")
@@ -133,23 +134,15 @@ func (s *Server) extractZip(payload []byte, defaultArch string) ([]string, error
 		if err != nil {
 			return nil, err
 		}
-		_, err = s.writeFile(dest, rc, isAPK(filepath.Base(dest)))
+		_, err = s.writeObject(context.Background(), dest, rc, isAPK(path.Base(dest)))
 		rc.Close()
 		if err != nil {
 			return nil, err
 		}
-		uploaded = append(uploaded, publicOSPath(s.dataDir, dest))
+		uploaded = append(uploaded, "/"+dest)
 	}
 	if len(uploaded) == 0 {
 		return nil, fmt.Errorf("invalid archive: no allowed package files found")
 	}
 	return uploaded, nil
-}
-
-func publicOSPath(dataDir, dest string) string {
-	rel, err := filepath.Rel(dataDir, dest)
-	if err != nil {
-		return filepath.ToSlash(dest)
-	}
-	return "/" + filepath.ToSlash(rel)
 }

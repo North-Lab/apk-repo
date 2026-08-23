@@ -20,12 +20,20 @@ func main() {
 	autoHTTPS := parseAutoHTTPS(domain, os.Getenv("AUTO_HTTPS"))
 	isolateCaddyHome(dataDir)
 
+	st, storeKind, err := newStoreFromEnv(dataDir)
+	if err != nil {
+		log.Error("store setup failed", "err", err)
+		os.Exit(1)
+	}
+
 	s, err := NewServer(Config{
 		DataDir:    dataDir,
 		Token:      os.Getenv("PUBLISH_TOKEN"),
 		BundledKey: findBundledKey(),
 		SigningKey: os.Getenv("SIGNING_KEY"),
 		MelangeBin: getenv("MELANGE_BIN", "melange"),
+		Store:      st,
+		StoreKind:  storeKind,
 		MaxUpload:  envInt64("MAX_UPLOAD_BYTES", defaultMaxUpload),
 		Logger:     log,
 	})
@@ -53,6 +61,7 @@ func main() {
 		"domain", domain,
 		"auto_https", autoHTTPS,
 		"dns01_cloudflare", autoHTTPS && domain != "" && cfToken != "",
+		"store", storeKind,
 		"data", dataDir,
 	)
 

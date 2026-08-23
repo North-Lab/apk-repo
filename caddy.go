@@ -25,7 +25,8 @@ func init() {
 var repoHandlerServer *Server
 
 // apkRepoHandler is a small http.handlers module that serves the existing
-// net/http mux (publish, reindex, listings, health) through in-process Caddy.
+// net/http mux (GET/PUT/DELETE /os via Store, publish, reindex) through
+// in-process Caddy. It does not file_server a local data dir.
 type apkRepoHandler struct{}
 
 func (apkRepoHandler) CaddyModule() caddy.ModuleInfo {

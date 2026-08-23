@@ -74,10 +74,10 @@ func TestArchiveDest(t *testing.T) {
 		ok         bool
 		wantSuffix string
 	}{
-		{"packages/x86_64/foo.apk", "", true, filepath.Join("os", "x86_64", "foo.apk")},
+		{"packages/x86_64/foo.apk", "", true, "os/x86_64/foo.apk"},
 		{"x86_64/APKINDEX.tar.gz", "", false, ""},
 		{"packages/x86_64/APKINDEX.tar.gz", "", false, ""},
-		{"foo.apk", "x86_64", true, filepath.Join("os", "x86_64", "foo.apk")},
+		{"foo.apk", "x86_64", true, "os/x86_64/foo.apk"},
 		{"foo.apk", "", false, ""},
 		{"../x86_64/foo.apk", "", false, ""},
 		{"packages/x86_64/../foo.apk", "", false, ""},
@@ -91,8 +91,8 @@ func TestArchiveDest(t *testing.T) {
 				t.Errorf("%q: expected ok, err=%v ok=%v", tc.name, err, ok)
 				continue
 			}
-			if dest != filepath.Join(dir, tc.wantSuffix) {
-				t.Errorf("%q: dest=%s", tc.name, dest)
+			if dest != tc.wantSuffix {
+				t.Errorf("%q: dest=%s want %s", tc.name, dest, tc.wantSuffix)
 			}
 			continue
 		}
