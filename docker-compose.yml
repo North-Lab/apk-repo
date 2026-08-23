@@ -1,0 +1,88 @@
+# Default local stack: MinIO (S3-compatible) + apk-repo.
+# Packages live in Store, not Caddy file_server. For disk-only:
+#   STORE=fs docker compose up --build --scale minio=0 --scale minio-init=0
+# Point at an existing endpoint by setting S3_ENDPOINT / S3_BUCKET / credentials.
+# Single-writer: do not run two apk-repo replicas against one bucket.
+services:
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address :9001
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minio-secret}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+    restart: unless-stopped
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      - minio
+    restart: on-failure
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        i=0
+        until mc alias set local http://minio:9000 "$${MINIO_ROOT_USER:-minio}" "$${MINIO_ROOT_PASSWORD:-minio-secret}"; do
+          i=$$((i+1))
+          [ $$i -gt 30 ] && exit 1
+          sleep 1
+        done
+        mc mb -p local/apk-repo || true
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minio-secret}
+
+  apk-repo:
+    build: .
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      PORT: "8080"
+      PUBLISH_TOKEN: ${PUBLISH_TOKEN:-}
+      DATA_DIR: /data
+      BUNDLED_KEY: /usr/share/apk-repo/melange.rsa.pub
+      SIGNING_KEY: /secrets/melange.rsa
+      MELANGE_BIN: /usr/bin/melange
+      DOMAIN: ${DOMAIN:-}
+      AUTO_HTTPS: ${AUTO_HTTPS:-off}
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:-}
+      CF_API_TOKEN: ${CF_API_TOKEN:-}
+      STORE: ${STORE:-s3}
+      S3_BUCKET: ${S3_BUCKET:-apk-repo}
+      S3_PREFIX: ${S3_PREFIX:-}
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_PATH_STYLE: ${S3_PATH_STYLE:-true}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-minio}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-minio-secret}
+      # Docker/K8s secret convention: FOO or FOO_FILE / FOO__FILE.
+      # Example: AWS_SECRET_ACCESS_KEY_FILE=/run/secrets/aws_secret
+      AWS_SECRET_ACCESS_KEY_FILE: ${AWS_SECRET_ACCESS_KEY_FILE:-}
+      AWS_ACCESS_KEY_ID_FILE: ${AWS_ACCESS_KEY_ID_FILE:-}
+      AWS_SESSION_TOKEN_FILE: ${AWS_SESSION_TOKEN_FILE:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+      AWS_PROFILE: ${AWS_PROFILE:-}
+      AWS_SHARED_CREDENTIALS_FILE: ${AWS_SHARED_CREDENTIALS_FILE:-}
+      AWS_CONFIG_FILE: ${AWS_CONFIG_FILE:-}
+    volumes:
+      - apk-data:/data
+      # Same RSA private key as North-Lab/builds (MELANGE_SIGNING_KEY / melange.rsa).
+      # Create this file before `compose up` — a missing bind-mount source becomes a directory.
+      - ${SIGNING_KEY_FILE:-./secrets/melange.rsa}:/secrets/melange.rsa:ro
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  apk-data:
+  minio-data:
