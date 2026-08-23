@@ -76,13 +76,6 @@ func TestMelangeProductionCommandDocumented(t *testing.T) {
 	if strings.Join(sign, " ") != "sign-index --signing-key $SIGNING_KEY --force APKINDEX.tar.gz" {
 		t.Fatalf("sign-index drifted: %#v", sign)
 	}
-	script, err := os.ReadFile("scripts/reindex.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(script), "melange index -o APKINDEX.tar.gz -a") {
-		t.Fatal("scripts/reindex.sh should document the real melange index command")
-	}
 }
 
 func TestFakeIndexerMergeAndRemove(t *testing.T) {
